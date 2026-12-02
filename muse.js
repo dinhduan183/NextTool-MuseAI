@@ -243,7 +243,7 @@ class MuseSession {
         const t = n.textContent.trim();
         if (t && after(n) && n.parentElement && outside(n.parentElement) && n.parentElement.offsetParent !== null) parts.push(t);
       }
-      return { videos, images, reply: parts.join(' ').slice(0, 400) };
+      return { videos, images, reply: parts.join(' ').slice(-4000) };
     }, marker);
   }
 
@@ -274,10 +274,9 @@ class MuseSession {
     let stable = 0; // số lần liên tiếp câu trả lời không đổi
     const norm = (s) => s.replace(/\s+/g, ' ').trim();
     const clean = (raw) => {
-      let r = norm(raw);
-      const p = norm(prompt);
-      if (r.startsWith(p)) r = r.slice(p.length);
-      return r.replace(/^[\s👍]+/u, '').replace(/\s*(Nhắn tin|Message)$/i, '').trim();
+      // Bỏ mọi chỗ lặp lại prompt của mình (Muse có thể hiện lại prompt sau tin nhắn), chỉ giữ chữ Muse trả lời.
+      const r = norm(raw).split(norm(prompt)).join(' ');
+      return norm(r).replace(/^[\s👍]+/u, '').replace(/\s*(Nhắn tin|Message)$/i, '').trim();
     };
     while (Date.now() < deadline) {
       await page.waitForTimeout(3000);
@@ -300,7 +299,7 @@ class MuseSession {
       // Muse đã trả lời xong (chữ đứng yên ~9 giây) mà là lời từ chối → báo lỗi ngay, không chờ hết giờ.
       const r = clean(lastReply);
       if (stable >= 3 && r && MuseSession.REFUSAL.test(r)) {
-        log(`Muse trả lời: ${r}`);
+        log(`Muse trả lời: ${r.slice(0, 1000)}`);
         const e = new Error(`Muse không tạo ${what}: ${r.slice(0, 300)}`);
         throw e;
       }
@@ -308,7 +307,7 @@ class MuseSession {
     if (!marked) throw new Error('Không thấy tin nhắn vừa gửi trong khung chat');
     if (lastReply) {
       const r = clean(lastReply);
-      if (r) log(`Muse trả lời: ${r}`);
+      if (r) log(`Muse trả lời: ${r.slice(0, 1000)}`);
     }
     if (!found) {
       const e = new Error(`Hết thời gian chờ (${Math.round(timeoutMs / 60000)} phút) mà chưa thấy ${what}`);

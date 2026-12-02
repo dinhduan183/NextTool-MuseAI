@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Thêm nút Tạm dừng / Chạy tiếp hàng chờ ở cột trái, và nút Dừng trên mục đang tạo (dừng ngay, bấm Thử lại để chạy lại)."
+  "changelog": "Sửa lỗi prompt dài: tool không nhận ra câu Muse từ chối nên vẫn chờ hết thời gian. Giờ báo lỗi ngay với mọi độ dài prompt."
 }
