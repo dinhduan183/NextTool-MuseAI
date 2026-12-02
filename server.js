@@ -28,7 +28,6 @@ const save = (f, v) => fs.writeFileSync(f, JSON.stringify(v, null, 2));
 const USAGE_TTL = 30 * 60 * 1000; // kiểm tra lại hạn mức nếu số liệu cũ hơn 30 phút
 const EXHAUSTED_RECHECK = 6 * 60 * 60 * 1000; // tài khoản hết hạn mức: 6 tiếng thử lại 1 lần
 const MAX_ATTEMPTS = 3;
-const MAX_LOGS = 50; // mỗi mục chỉ giữ 50 dòng nhật ký gần nhất
 
 let accounts = load(ACC_FILE, []);
 let jobs = load(JOB_FILE, []);
@@ -40,8 +39,19 @@ jobs.forEach((j) => {
   if (!j.kind) j.kind = 'video';
   if (!j.batch) j.batch = `old-${j.kind}-${Math.floor(j.createdAt / 60000)}`;
   if (j.status === 'running') j.status = 'queued';
-  if (j.logs && j.logs.length > MAX_LOGS) j.logs = j.logs.slice(-MAX_LOGS);
   (j.images || []).forEach((i) => { if (!i.file && i.path) i.file = path.basename(i.path); });
+});
+// Nhật ký mỗi mục nằm ở file riêng data/logs/<id>.log, không nằm trong jobs.json cho nhẹ.
+const LOGS = path.join(DATA, 'logs');
+fs.mkdirSync(LOGS, { recursive: true });
+const logFile = (id) => path.join(LOGS, id + '.log');
+const dropLog = (id) => fs.unlink(logFile(id), () => {});
+jobs.forEach((j) => {
+  if (Array.isArray(j.logs)) {
+    if (j.logs.length) fs.writeFileSync(logFile(j.id), j.logs.join('\n') + '\n');
+    j.nlog = j.logs.length;
+    delete j.logs;
+  }
 });
 // Mục tạo trước khi có số thứ tự → đánh số theo thứ tự trong lượt.
 {
@@ -79,13 +89,39 @@ jobs.forEach((j) => {
 });
 const saveProj = () => save(PROJ_FILE, projects);
 saveProj();
-save(JOB_FILE, jobs);
+fs.writeFileSync(JOB_FILE, JSON.stringify(jobs));
 
 const saveAcc = () => save(ACC_FILE, accounts);
-// Gom các lần lưu danh sách trong 1 giây thành 1 lần ghi file.
-let jobsTimer = null;
-const flushJobs = () => { if (jobsTimer) { clearTimeout(jobsTimer); jobsTimer = null; save(JOB_FILE, jobs); } };
-const saveJobs = () => { if (!jobsTimer) jobsTimer = setTimeout(() => { jobsTimer = null; save(JOB_FILE, jobs); }, 1000); };
+// Lưu danh sách: gom các thay đổi trong 2 giây thành 1 lần ghi, ghi ra file tạm rồi đổi tên (không chặn tool, không hỏng file nếu tắt giữa chừng).
+let jobsTimer = null, jobsWriting = false, jobsAgain = false;
+async function writeJobs() {
+  if (jobsWriting) { jobsAgain = true; return; }
+  jobsWriting = true;
+  try {
+    const tmp = JOB_FILE + '.tmp';
+    await fs.promises.writeFile(tmp, JSON.stringify(jobs));
+    await fs.promises.rename(tmp, JOB_FILE);
+  } catch (e) { console.error('Lỗi lưu jobs.json:', e.message); }
+  jobsWriting = false;
+  if (jobsAgain) { jobsAgain = false; writeJobs(); }
+}
+const saveJobs = () => { if (!jobsTimer) jobsTimer = setTimeout(() => { jobsTimer = null; writeJobs(); }, 2000); };
+const flushJobs = () => {
+  if (jobsTimer) clearTimeout(jobsTimer);
+  jobsTimer = null;
+  const tmp = JOB_FILE + '.flush';
+  fs.writeFileSync(tmp, JSON.stringify(jobs));
+  fs.renameSync(tmp, JOB_FILE);
+};
+// Bỏ các mục khỏi danh sách (kèm file nhật ký). File video/ảnh trong output không bị đụng tới.
+function dropJobs(pred) {
+  const keep = [];
+  for (const j of jobs) { if (pred(j)) dropLog(j.id); else keep.push(j); }
+  const n = jobs.length - keep.length;
+  jobs = keep;
+  if (n) saveJobs();
+  return n;
+}
 const sessions = new Map(); // accountId -> MuseSession
 const busy = new Set(); // accountId đang chạy job hoặc đang kiểm tra
 
@@ -152,10 +188,9 @@ async function runJob(acc, job) {
   job.finishedAt = null;
   job.error = null;
   job.attempts = (job.attempts || 0) + 1;
-  job.logs = job.logs || [];
   const log = (m) => {
-    job.logs.push(`${new Date().toLocaleTimeString('vi-VN')} ${m}`);
-    if (job.logs.length > MAX_LOGS) job.logs.splice(0, job.logs.length - MAX_LOGS);
+    job.nlog = (job.nlog || 0) + 1;
+    fs.appendFile(logFile(job.id), `${new Date().toLocaleTimeString('vi-VN')} ${m}\n`, () => {});
   };
   saveJobs();
   let requeue = false;
@@ -369,17 +404,73 @@ const upload = multer({
   limits: { fileSize: 30 * 1024 * 1024 },
 });
 
-// Danh sách gửi về giao diện không kèm nhật ký (chỉ số dòng), nhật ký lấy riêng khi xem chi tiết.
-const publicJob = ({ logs, ...j }) => ({ ...j, nlog: logs ? logs.length : 0 });
+// Giao diện chỉ nhận đúng phần đang xem: số đếm + một trang thẻ của dự án/loại/tab đang mở.
+// Query: project, vf/if (tab lọc video/ảnh), vn/in (số thẻ cần hiện).
+const FILTERS = { all: null, active: ['queued', 'running'], done: ['done'], error: ['error'] };
+const isLive = (j) => j.status === 'running' || j.status === 'queued';
+const matchFilter = (f, j) => !FILTERS[f] || FILTERS[f].includes(j.status);
+function buildView(pid, kind, filter, limit, qpos) {
+  const counts = { all: 0, active: 0, done: 0, error: 0 };
+  const groups = new Map(); // batch -> { all: [...] , vis: [...] }
+  for (const j of jobs) {
+    if (j.projectId !== pid || (j.kind || 'video') !== kind) continue;
+    counts.all++;
+    if (isLive(j)) counts.active++; else if (j.status === 'done') counts.done++; else if (j.status === 'error') counts.error++;
+    let g = groups.get(j.batch);
+    if (!g) groups.set(j.batch, (g = { b: j.batch, n: { total: 0, done: 0, running: 0, queued: 0, error: 0 }, t0: j.createdAt, tMax: 0, live: false, vis: [] }));
+    g.n.total++; g.n[j.status]++;
+    if (j.createdAt < g.t0) g.t0 = j.createdAt;
+    if (j.createdAt > g.tMax) g.tMax = j.createdAt;
+    if (isLive(j)) g.live = true;
+    if (matchFilter(filter, j)) g.vis.push(j);
+  }
+  // Lượt đang chạy lên trước, còn lại mới nhất trước; trong lượt giữ thứ tự tạo.
+  const ordered = [...groups.values()].filter((g) => g.vis.length).sort((a, b) => (b.live - a.live) || (b.tMax - a.tMax));
+  let total = 0, left = limit;
+  const batches = [];
+  for (const g of ordered) {
+    total += g.vis.length;
+    if (left <= 0) continue;
+    const page = g.vis.slice(0, left);
+    left -= page.length;
+    batches.push({ b: g.b, n: g.n, t0: g.t0, jobs: page.map((j) => (j.status === 'queued' ? { ...j, pos: qpos.get(j.id) } : j)) });
+  }
+  return { counts, total, batches };
+}
 app.get('/api/state', (req, res) => {
-  const out = [];
-  for (let i = jobs.length - 1; i >= 0; i--) out.push(publicJob(jobs[i]));
-  res.json({ accounts: accounts.map(publicAcc), projects, jobs: out, settings, history, platform: process.platform, update });
+  const q = req.query;
+  const qpos = new Map();
+  const stats = { running: 0, queued: 0, error: 0, active: { video: 0, image: 0 } };
+  const pc = new Map(projects.map((p) => [p.id, { video: { done: 0, live: false }, image: { done: 0, live: false } }]));
+  for (const j of jobs) {
+    const k = j.kind || 'video', c = pc.get(j.projectId);
+    if (j.status === 'queued') qpos.set(j.id, ++stats.queued);
+    else if (j.status === 'running') stats.running++;
+    else if (j.status === 'error') stats.error++;
+    if (isLive(j)) { stats.active[k]++; if (c) c[k].live = true; }
+    else if (j.status === 'done' && c) c[k].done++;
+  }
+  const pid = projects.some((p) => p.id === q.project) ? q.project : projects[projects.length - 1].id;
+  const lim = (v) => Math.max(1, Math.min(5000, parseInt(v) || 60));
+  const flt = (v) => (v in FILTERS ? v : 'all');
+  res.json({
+    accounts: accounts.map(publicAcc), projects: projects.map((p) => ({ ...p, counts: pc.get(p.id) })), project: pid,
+    stats, settings, history, platform: process.platform, update,
+    view: { video: buildView(pid, 'video', flt(q.vf), lim(q.vn), qpos), image: buildView(pid, 'image', flt(q.if), lim(q.in), qpos) },
+  });
+});
+// Danh sách id theo bộ lọc (dùng cho Chọn tất cả / Chọn cả lượt / Tải cả lượt).
+app.get('/api/jobs/ids', (req, res) => {
+  const { project, kind, filter, batch, done } = req.query;
+  const f = filter in FILTERS ? filter : 'all';
+  const ids = jobs.filter((j) => j.projectId === project && (j.kind || 'video') === kind && matchFilter(f, j) && (!batch || j.batch === batch)
+    && j.status !== 'running' && (!done || j.file)).map((j) => j.id);
+  res.json(ids);
 });
 app.get('/api/jobs/:id', (req, res) => {
   const j = jobs.find((x) => x.id === req.params.id);
   if (!j) return res.status(404).json({ error: 'Không tìm thấy' });
-  res.json(j);
+  fs.readFile(logFile(j.id), 'utf8', (e, t) => res.json({ ...j, logs: t ? t.trimEnd().split('\n') : [] }));
 });
 
 // Tự bỏ khỏi danh sách các mục đã xong quá N ngày (file trong output vẫn giữ).
@@ -387,9 +478,7 @@ const OLD_DAYS = 7;
 function pruneOld() {
   if (!settings.autoPrune) return;
   const cut = Date.now() - OLD_DAYS * 86400000;
-  const n = jobs.length;
-  jobs = jobs.filter((j) => !(j.status === 'done' && (j.finishedAt || j.createdAt) < cut));
-  if (jobs.length !== n) saveJobs();
+  dropJobs((j) => j.status === 'done' && (j.finishedAt || j.createdAt) < cut);
 }
 pruneOld();
 setInterval(pruneOld, 60 * 60 * 1000);
@@ -518,7 +607,7 @@ app.post('/api/jobs', uploadImages, (req, res) => {
         images: (it.images || []).map((k) => files[k]).filter(Boolean),
         ratio: req.body.ratio || '', duration: req.body.kind === 'image' ? '' : req.body.duration || '',
         wrap: settings.wrapPrompt !== false,
-        status: 'queued', createdAt: Date.now(), attempts: 0, logs: [],
+        status: 'queued', createdAt: Date.now(), attempts: 0, nlog: 0,
       });
       n++;
     }
@@ -535,7 +624,7 @@ app.post('/api/jobs', uploadImages, (req, res) => {
   res.json({ created: n });
 });
 
-const resetJob = (j) => Object.assign(j, { status: 'queued', error: null, logs: [], attempts: 0, accountId: null, accountName: null, finishedAt: null });
+const resetJob = (j) => (dropLog(j.id), Object.assign(j, { status: 'queued', error: null, nlog: 0, attempts: 0, accountId: null, accountName: null, finishedAt: null }));
 
 app.post('/api/jobs/:id/retry', (req, res) => {
   const j = jobs.find((x) => x.id === req.params.id);
@@ -560,24 +649,23 @@ app.post('/api/jobs/retry-errors', (req, res) => {
 app.delete('/api/jobs/:id', (req, res) => {
   const j = jobs.find((x) => x.id === req.params.id);
   if (j && j.status === 'running') return res.status(409).json({ error: 'Job đang chạy' });
-  jobs = jobs.filter((x) => x.id !== req.params.id);
+  dropJobs((x) => x.id === req.params.id);
   saveJobs();
   res.json({ ok: true });
 });
 
 app.post('/api/jobs/clear', (req, res) => {
   const which = (req.body && req.body.which) || 'finished';
-  const pid = req.body && req.body.projectId;
+  const pid = req.body && req.body.projectId, kind = req.body && req.body.kind;
   const drop = { finished: ['done', 'error'], done: ['done'], error: ['error'], queued: ['queued'] }[which] || [];
-  jobs = jobs.filter((j) => !(drop.includes(j.status) && (!pid || j.projectId === pid)));
-  saveJobs();
-  res.json({ ok: true });
+  const n = dropJobs((j) => drop.includes(j.status) && (!pid || j.projectId === pid) && (!kind || (j.kind || 'video') === kind));
+  res.json({ ok: true, removed: n });
 });
 
 // Xoá nhiều mục khỏi danh sách (file vẫn giữ).
 app.post('/api/jobs/delete', (req, res) => {
   const ids = new Set((req.body && req.body.ids) || []);
-  jobs = jobs.filter((j) => !(ids.has(j.id) && j.status !== 'running'));
+  dropJobs((j) => ids.has(j.id) && j.status !== 'running');
   saveJobs();
   res.json({ ok: true });
 });
@@ -616,7 +704,7 @@ app.delete('/api/projects/:id', (req, res) => {
   if (jobs.some((j) => j.projectId === req.params.id && ['queued', 'running'].includes(j.status)))
     return res.status(409).json({ error: 'Dự án còn video đang chờ hoặc đang tạo' });
   projects = projects.filter((p) => p.id !== req.params.id);
-  jobs = jobs.filter((j) => j.projectId !== req.params.id);
+  dropJobs((j) => j.projectId === req.params.id);
   saveProj();
   saveJobs();
   res.json({ ok: true });
