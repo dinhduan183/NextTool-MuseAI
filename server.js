@@ -31,7 +31,7 @@ const MAX_ATTEMPTS = 3;
 
 let accounts = load(ACC_FILE, []);
 let jobs = load(JOB_FILE, []);
-let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true }, load(SET_FILE, {}));
+let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0 }, load(SET_FILE, {}));
 const HIST_FILE = path.join(DATA, 'history.json');
 let history = Object.assign({ video: [], image: [] }, load(HIST_FILE, {}));
 // Job đang chạy dở khi tắt tool → đưa về hàng chờ.
@@ -113,14 +113,37 @@ const flushJobs = () => {
   fs.writeFileSync(tmp, JSON.stringify(jobs));
   fs.renameSync(tmp, JOB_FILE);
 };
-// Bỏ các mục khỏi danh sách (kèm file nhật ký). File video/ảnh trong output không bị đụng tới.
+// Bỏ các mục khỏi danh sách (kèm file nhật ký và ảnh tham chiếu không còn mục nào dùng).
+// File video/ảnh trong output không bị đụng tới.
 function dropJobs(pred) {
-  const keep = [];
-  for (const j of jobs) { if (pred(j)) dropLog(j.id); else keep.push(j); }
+  const keep = [], imgs = new Set();
+  for (const j of jobs) {
+    if (pred(j)) { dropLog(j.id); for (const i of j.images || []) if (i.file) imgs.add(i.file); }
+    else keep.push(j);
+  }
   const n = jobs.length - keep.length;
   jobs = keep;
+  if (imgs.size) {
+    for (const j of jobs) for (const i of j.images || []) imgs.delete(i.file);
+    for (const f of imgs) fs.unlink(path.join(UPLOADS, path.basename(f)), () => {});
+  }
   if (n) saveJobs();
   return n;
+}
+// Xoá ảnh tham chiếu mồ côi (không mục nào dùng). Bỏ qua ảnh mới tải lên dưới 1 tiếng
+// để không đụng ảnh của lệnh tạo đang gửi dở.
+function sweepUploads() {
+  const used = new Set();
+  for (const j of jobs) for (const i of j.images || []) if (i.file) used.add(i.file);
+  const cut = Date.now() - 60 * 60 * 1000;
+  fs.readdir(UPLOADS, (e, names) => {
+    if (e) return;
+    for (const f of names) {
+      if (used.has(f)) continue;
+      const fp = path.join(UPLOADS, f);
+      fs.stat(fp, (e2, st) => { if (!e2 && st.isFile() && st.mtimeMs < cut) fs.unlink(fp, () => {}); });
+    }
+  });
 }
 const sessions = new Map(); // accountId -> MuseSession
 const busy = new Set(); // accountId đang chạy job hoặc đang kiểm tra
@@ -455,7 +478,7 @@ app.get('/api/state', (req, res) => {
   const flt = (v) => (v in FILTERS ? v : 'all');
   res.json({
     accounts: accounts.map(publicAcc), projects: projects.map((p) => ({ ...p, counts: pc.get(p.id) })), project: pid,
-    stats, settings, history, platform: process.platform, update,
+    stats, settings, history, platform: process.platform, update, disk: diskInfo(),
     view: { video: buildView(pid, 'video', flt(q.vf), lim(q.vn), qpos), image: buildView(pid, 'image', flt(q.if), lim(q.in), qpos) },
   });
 });
@@ -481,7 +504,39 @@ function pruneOld() {
   dropJobs((j) => j.status === 'done' && (j.finishedAt || j.createdAt) < cut);
 }
 pruneOld();
+sweepUploads();
 setInterval(pruneOld, 60 * 60 * 1000);
+
+// Dung lượng thư mục output và ổ đĩa — đo 10 phút 1 lần (đo đệ quy nên không làm mỗi lần làm mới).
+const disk = { output: 0, free: null, total: null, at: 0 };
+async function dirSize(d) {
+  let sum = 0, ents;
+  try { ents = await fs.promises.readdir(d, { withFileTypes: true }); } catch { return 0; }
+  for (const e of ents) {
+    const fp = path.join(d, e.name);
+    if (e.isDirectory()) sum += await dirSize(fp);
+    else if (e.isFile()) { try { sum += (await fs.promises.stat(fp)).size; } catch {} }
+  }
+  return sum;
+}
+let diskBusy = false;
+async function measureDisk() {
+  if (diskBusy) return;
+  diskBusy = true;
+  try {
+    disk.output = await dirSize(OUTPUT);
+    try { const st = await fs.promises.statfs(OUTPUT); disk.free = st.bavail * st.bsize; disk.total = st.blocks * st.bsize; } catch {}
+    disk.at = Date.now();
+  } finally { diskBusy = false; }
+}
+measureDisk();
+setInterval(measureDisk, 10 * 60 * 1000);
+const LOW_DISK = 10 * 1024 ** 3; // cảnh báo khi ổ còn dưới 10 GB
+const diskInfo = () => {
+  const lim = (settings.warnOutputGB || 0) * 1024 ** 3;
+  return { ...disk, lowDisk: disk.free != null && disk.free < LOW_DISK, bigOutput: lim > 0 && disk.output > lim };
+};
+app.post('/api/disk/measure', async (req, res) => { await measureDisk(); res.json(diskInfo()); });
 
 app.post('/api/accounts', (req, res) => {
   const { name, cookie } = req.body || {};
@@ -711,11 +766,12 @@ app.delete('/api/projects/:id', (req, res) => {
 });
 
 app.post('/api/settings', (req, res) => {
-  const { headless, timeoutMin, wrapPrompt, notify, autoPrune } = req.body || {};
+  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB } = req.body || {};
   if (headless !== undefined) settings.headless = !!headless;
   if (wrapPrompt !== undefined) settings.wrapPrompt = !!wrapPrompt;
   if (notify !== undefined) settings.notify = !!notify;
   if (autoPrune !== undefined) { settings.autoPrune = !!autoPrune; pruneOld(); }
+  if (warnOutputGB !== undefined) settings.warnOutputGB = Math.max(0, Math.min(100000, Math.round(+warnOutputGB) || 0));
   if (timeoutMin) settings.timeoutMin = Math.max(1, Math.min(60, +timeoutMin));
   save(SET_FILE, settings);
   res.json(settings);

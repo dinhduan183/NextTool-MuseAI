@@ -35,6 +35,7 @@
   .brand .logo { width:28px; height:28px; flex:none; display:block; }
   .upd-box { margin:0 4px 10px; padding:10px 12px; border-radius:10px; background:var(--acc-soft); font-size:12.5px; line-height:1.4; }
   .upd-box button { margin-top:8px; width:100%; justify-content:center; }
+  .upd-box.warn { background:#fde8e8; color:#9b1c1c; }
   .brand-t { display:flex; flex-direction:column; line-height:1.2; }
   .brand-t small { font-size:11px; font-weight:500; color:var(--mut); }
   .brand .logo svg { width:100%; height:100%; display:block; }
@@ -324,6 +325,7 @@
   </div>
   <span class="sp"></span>
   <div class="upd-box" id="updBox" hidden></div>
+  <div class="upd-box warn" id="diskBox" hidden></div>
   <div class="side-stats" id="stats"></div>
   <button class="side-folder" onclick="openFolder()">📁 Thư mục output</button>
 </nav>
@@ -361,8 +363,10 @@
         <label class="switch"><input type="checkbox" id="showBrowser"><span></span></label></div>
       <div class="setrow"><div><div class="st-t">Thời gian chờ tối đa mỗi lượt tạo</div><div class="small mut">Quá thời gian này mà Muse chưa trả video/ảnh thì báo lỗi (hoặc chuyển tài khoản nếu hết hạn mức).</div></div>
         <div class="num-unit"><input type="number" id="timeoutMin" min="1" max="60"><span class="small mut">phút</span></div></div>
-      <div class="setrow"><div><div class="st-t">Thư mục lưu video và ảnh</div><div class="small mut">Mỗi dự án một thư mục con trong <code>output/</code>.</div></div>
-        <button onclick="openFolder()">📁 Mở thư mục</button></div>
+      <div class="setrow"><div><div class="st-t">Thư mục lưu video và ảnh</div><div class="small mut">Mỗi dự án một thư mục con trong <code>output/</code>.</div><div class="small mut" id="diskInfo">…</div></div>
+        <div style="display:flex;gap:8px;flex:none"><button id="diskBtn" onclick="measureDisk()">↻ Đo lại</button><button onclick="openFolder()">📁 Mở thư mục</button></div></div>
+      <div class="setrow"><div><div class="st-t">Nhắc khi thư mục output quá lớn</div><div class="small mut">Hiện cảnh báo khi <code>output/</code> vượt mức này (để 0 là không nhắc). Tool luôn cảnh báo khi ổ đĩa còn dưới 10 GB. Tool không tự xoá video/ảnh — bạn tự chép đi hoặc xoá bớt.</div></div>
+        <div class="num-unit"><input type="number" id="warnOutputGB" min="0" step="10"><span class="small mut">GB</span></div></div>
       <div class="setrow"><div><div class="st-t">Tự thêm câu lệnh vào đầu prompt</div><div class="small mut">Ghép tỉ lệ và thời lượng đã chọn vào đầu mỗi prompt, VD: <i>“Tạo video dài 10 giây, tỉ lệ 16:9: …”</i>, <i>“Tạo ảnh tỉ lệ 16:9: …”</i>. Tắt nếu muốn gửi nguyên văn prompt cho Muse.</div></div>
         <label class="switch"><input type="checkbox" id="wrapPrompt"><span></span></label></div>
       <div class="setrow"><div><div class="st-t">Thông báo khi xong</div><div class="small mut">Hiện thông báo của hệ thống (kèm tiếng) khi mọi video/ảnh của một lượt tạo đã xong.</div></div>
@@ -971,6 +975,23 @@ function renderUpdate() {
   $('updInfo').textContent = `Đang dùng ${fmtVer(u.current)}` + (u.error ? ` · ${u.error}` : u.latest ? (u.available ? ` · có bản mới ${fmtVer(u.latest)}` : ' · đã là bản mới nhất') : '') + (u.checkedAt ? ` · kiểm tra ${ago(u.checkedAt)}` : '');
   $('updApplyBtn').hidden = !u.available;
 }
+const fmtGB = (b) => b < 1024 ** 3 ? Math.round(b / 1024 ** 2) + ' MB' : (b / 1024 ** 3).toFixed(b < 10 * 1024 ** 3 ? 1 : 0) + ' GB';
+function renderDisk() {
+  const d = state.disk; if (!d) return;
+  $('diskInfo').textContent = d.at ? `output đang chiếm ${fmtGB(d.output)}` + (d.free != null ? ` · ổ đĩa còn trống ${fmtGB(d.free)}` : '') + ` · đo ${ago(d.at)}` : 'Đang đo dung lượng…';
+  const msg = [];
+  if (d.lowDisk) msg.push(`<b>Ổ đĩa sắp đầy</b><br><span>Chỉ còn ${fmtGB(d.free)} trống.</span>`);
+  if (d.bigOutput) msg.push(`<b>Thư mục output đã ${fmtGB(d.output)}</b><br><span>Vượt mức nhắc ${state.settings.warnOutputGB} GB.</span>`);
+  const box = $('diskBox');
+  box.hidden = !msg.length;
+  if (msg.length) box.innerHTML = msg.join('<br>') + `<div style="margin-top:4px">Hãy chép video/ảnh đã tạo sang chỗ khác hoặc xoá bớt.</div><button class="sm" onclick="openFolder()">📁 Mở thư mục output</button>`;
+}
+async function measureDisk() {
+  $('diskBtn').disabled = true;
+  try { state.disk = await api('/api/disk/measure', { json: {} }); renderDisk(); }
+  catch (e) { toast(e.message, true); }
+  finally { $('diskBtn').disabled = false; }
+}
 async function checkUpd() {
   $('updCheckBtn').disabled = true;
   try { state.update = await api('/api/update?force=1'); renderUpdate(); toast(state.update.error || (state.update.available ? 'Có bản mới ' + fmtVer(state.update.latest) : 'Đã là bản mới nhất'), !!state.update.error); }
@@ -1230,13 +1251,14 @@ function renderBadges() {
 }
 $('showBrowser').onchange = () => post('/api/settings', { headless: !$('showBrowser').checked }).then(() => toast('Áp dụng cho lượt tạo tiếp theo'));
 $('timeoutMin').onchange = () => post('/api/settings', { timeoutMin: $('timeoutMin').value });
+$('warnOutputGB').onchange = () => post('/api/settings', { warnOutputGB: $('warnOutputGB').value }).then(() => { toast('Đã lưu'); refresh(true); });
 $('wrapPrompt').onchange = () => post('/api/settings', { wrapPrompt: $('wrapPrompt').checked }).then(() => toast('Đã lưu'));
 $('notify').onchange = () => post('/api/settings', { notify: $('notify').checked }).then(() => toast('Đã lưu'));
 $('autoPrune').onchange = () => post('/api/settings', { autoPrune: $('autoPrune').checked }).then(() => { toast('Đã lưu'); refresh(); });
 
 // ---------- Khởi tạo ----------
 function renderAll(force) {
-  ensureProject(); renderProjects(); renderAccs(); renderStats(); renderBadges(); renderUpdate();
+  ensureProject(); renderProjects(); renderAccs(); renderStats(); renderBadges(); renderUpdate(); renderDisk();
   for (const k of ['video', 'image']) { renderTabs(k); renderJobs(k, force); renderSum(k); }
 }
 let lastState = '', reqNo = 0;
@@ -1254,6 +1276,7 @@ async function refresh(force) {
   for (const k of ['video', 'image']) for (const g of state.view[k].batches) for (const j of g.jobs) loaded.set(j.id, j);
   renderAll();
   if (document.activeElement !== $('timeoutMin')) $('timeoutMin').value = state.settings.timeoutMin;
+  if (document.activeElement !== $('warnOutputGB')) $('warnOutputGB').value = state.settings.warnOutputGB || 0;
   $('showBrowser').checked = !state.settings.headless;
   $('wrapPrompt').checked = state.settings.wrapPrompt !== false;
   $('notify').checked = state.settings.notify !== false;
