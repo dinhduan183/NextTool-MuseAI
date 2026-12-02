@@ -32,7 +32,7 @@ const MAX_LOGS = 50; // mỗi mục chỉ giữ 50 dòng nhật ký gần nhất
 
 let accounts = load(ACC_FILE, []);
 let jobs = load(JOB_FILE, []);
-let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true }, load(SET_FILE, {}));
+let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true }, load(SET_FILE, {}));
 const HIST_FILE = path.join(DATA, 'history.json');
 let history = Object.assign({ video: [], image: [] }, load(HIST_FILE, {}));
 // Job đang chạy dở khi tắt tool → đưa về hàng chờ.
