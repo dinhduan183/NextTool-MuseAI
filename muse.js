@@ -247,6 +247,9 @@ class MuseSession {
     }, marker);
   }
 
+  // Muse trả lời bằng chữ thay vì tạo (hết lượt, không hỗ trợ khu vực, từ chối nội dung…).
+  static REFUSAL = /chưa tạo được|không tạo được|không thể tạo|giới hạn|không khả dụng|thử lại sau|vi phạm|chính sách|không hỗ trợ|can'?t (create|generate|make)|cannot (create|generate|make)|couldn'?t (create|generate|make)|unable to|limit|not available|unavailable|try again later|policy/i;
+
   async generate({ kind = 'video', prompt, images = [], outDir, fileBase, timeoutMs, log }) {
     const what = kind === 'image' ? 'ảnh' : 'video';
     await this.open();
@@ -268,6 +271,14 @@ class MuseSession {
     let marked = false;
     let found = null;
     let lastReply = '';
+    let stable = 0; // số lần liên tiếp câu trả lời không đổi
+    const norm = (s) => s.replace(/\s+/g, ' ').trim();
+    const clean = (raw) => {
+      let r = norm(raw);
+      const p = norm(prompt);
+      if (r.startsWith(p)) r = r.slice(p.length);
+      return r.replace(/^[\s👍]+/u, '').replace(/\s*(Nhắn tin|Message)$/i, '').trim();
+    };
     while (Date.now() < deadline) {
       await page.waitForTimeout(3000);
       if (!marked) {
@@ -280,19 +291,23 @@ class MuseSession {
       if (reply && reply !== lastReply) {
         lastReply = reply;
         this.lastReply = reply;
-      }
+        stable = 0;
+      } else if (reply) stable++;
       if (media.length) {
         found = media[media.length - 1];
         break;
       }
+      // Muse đã trả lời xong (chữ đứng yên ~9 giây) mà là lời từ chối → báo lỗi ngay, không chờ hết giờ.
+      const r = clean(lastReply);
+      if (stable >= 3 && r && MuseSession.REFUSAL.test(r)) {
+        log(`Muse trả lời: ${r}`);
+        const e = new Error(`Muse không tạo ${what}: ${r.slice(0, 300)}`);
+        throw e;
+      }
     }
     if (!marked) throw new Error('Không thấy tin nhắn vừa gửi trong khung chat');
     if (lastReply) {
-      const norm = (s) => s.replace(/\s+/g, ' ').trim();
-      let r = norm(lastReply);
-      const p = norm(prompt);
-      if (r.startsWith(p)) r = r.slice(p.length);
-      r = r.replace(/^[\s👍]+/u, '').replace(/\s*(Nhắn tin|Message)$/i, '').trim();
+      const r = clean(lastReply);
       if (r) log(`Muse trả lời: ${r}`);
     }
     if (!found) {
