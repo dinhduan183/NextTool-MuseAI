@@ -28,6 +28,7 @@ const save = (f, v) => fs.writeFileSync(f, JSON.stringify(v, null, 2));
 const USAGE_TTL = 30 * 60 * 1000; // kiểm tra lại hạn mức nếu số liệu cũ hơn 30 phút
 const EXHAUSTED_RECHECK = 6 * 60 * 60 * 1000; // tài khoản hết hạn mức: 6 tiếng thử lại 1 lần
 const MAX_ATTEMPTS = 3;
+const MAX_LOGS = 50; // mỗi mục chỉ giữ 50 dòng nhật ký gần nhất
 
 let accounts = load(ACC_FILE, []);
 let jobs = load(JOB_FILE, []);
@@ -39,6 +40,7 @@ jobs.forEach((j) => {
   if (!j.kind) j.kind = 'video';
   if (!j.batch) j.batch = `old-${j.kind}-${Math.floor(j.createdAt / 60000)}`;
   if (j.status === 'running') j.status = 'queued';
+  if (j.logs && j.logs.length > MAX_LOGS) j.logs = j.logs.slice(-MAX_LOGS);
   (j.images || []).forEach((i) => { if (!i.file && i.path) i.file = path.basename(i.path); });
 });
 // Mục tạo trước khi có số thứ tự → đánh số theo thứ tự trong lượt.
@@ -80,7 +82,10 @@ saveProj();
 save(JOB_FILE, jobs);
 
 const saveAcc = () => save(ACC_FILE, accounts);
-const saveJobs = () => save(JOB_FILE, jobs);
+// Gom các lần lưu danh sách trong 1 giây thành 1 lần ghi file.
+let jobsTimer = null;
+const flushJobs = () => { if (jobsTimer) { clearTimeout(jobsTimer); jobsTimer = null; save(JOB_FILE, jobs); } };
+const saveJobs = () => { if (!jobsTimer) jobsTimer = setTimeout(() => { jobsTimer = null; save(JOB_FILE, jobs); }, 1000); };
 const sessions = new Map(); // accountId -> MuseSession
 const busy = new Set(); // accountId đang chạy job hoặc đang kiểm tra
 
@@ -148,7 +153,10 @@ async function runJob(acc, job) {
   job.error = null;
   job.attempts = (job.attempts || 0) + 1;
   job.logs = job.logs || [];
-  const log = (m) => { job.logs.push(`${new Date().toLocaleTimeString('vi-VN')} ${m}`); };
+  const log = (m) => {
+    job.logs.push(`${new Date().toLocaleTimeString('vi-VN')} ${m}`);
+    if (job.logs.length > MAX_LOGS) job.logs.splice(0, job.logs.length - MAX_LOGS);
+  };
   saveJobs();
   let requeue = false;
   try {
@@ -361,9 +369,30 @@ const upload = multer({
   limits: { fileSize: 30 * 1024 * 1024 },
 });
 
+// Danh sách gửi về giao diện không kèm nhật ký (chỉ số dòng), nhật ký lấy riêng khi xem chi tiết.
+const publicJob = ({ logs, ...j }) => ({ ...j, nlog: logs ? logs.length : 0 });
 app.get('/api/state', (req, res) => {
-  res.json({ accounts: accounts.map(publicAcc), projects, jobs: jobs.slice().reverse(), settings, history, platform: process.platform, update });
+  const out = [];
+  for (let i = jobs.length - 1; i >= 0; i--) out.push(publicJob(jobs[i]));
+  res.json({ accounts: accounts.map(publicAcc), projects, jobs: out, settings, history, platform: process.platform, update });
 });
+app.get('/api/jobs/:id', (req, res) => {
+  const j = jobs.find((x) => x.id === req.params.id);
+  if (!j) return res.status(404).json({ error: 'Không tìm thấy' });
+  res.json(j);
+});
+
+// Tự bỏ khỏi danh sách các mục đã xong quá N ngày (file trong output vẫn giữ).
+const OLD_DAYS = 7;
+function pruneOld() {
+  if (!settings.autoPrune) return;
+  const cut = Date.now() - OLD_DAYS * 86400000;
+  const n = jobs.length;
+  jobs = jobs.filter((j) => !(j.status === 'done' && (j.finishedAt || j.createdAt) < cut));
+  if (jobs.length !== n) saveJobs();
+}
+pruneOld();
+setInterval(pruneOld, 60 * 60 * 1000);
 
 app.post('/api/accounts', (req, res) => {
   const { name, cookie } = req.body || {};
@@ -594,10 +623,11 @@ app.delete('/api/projects/:id', (req, res) => {
 });
 
 app.post('/api/settings', (req, res) => {
-  const { headless, timeoutMin, wrapPrompt, notify } = req.body || {};
+  const { headless, timeoutMin, wrapPrompt, notify, autoPrune } = req.body || {};
   if (headless !== undefined) settings.headless = !!headless;
   if (wrapPrompt !== undefined) settings.wrapPrompt = !!wrapPrompt;
   if (notify !== undefined) settings.notify = !!notify;
+  if (autoPrune !== undefined) { settings.autoPrune = !!autoPrune; pruneOld(); }
   if (timeoutMin) settings.timeoutMin = Math.max(1, Math.min(60, +timeoutMin));
   save(SET_FILE, settings);
   res.json(settings);
@@ -692,7 +722,7 @@ app.post('/api/update/apply', async (req, res) => {
     const v = await applyUpdate();
     update.current = v; update.available = false;
     res.json({ ok: true, version: v, restarting: update.canRestart });
-    if (update.canRestart) setTimeout(async () => { await shutdown().catch(() => {}); process.exit(42); }, 500);
+    if (update.canRestart) setTimeout(async () => { await shutdown().catch(() => {}); flushJobs(); process.exit(42); }, 500);
   } catch (e) {
     res.status(500).json({ error: e.message });
   } finally {
@@ -707,6 +737,6 @@ app.listen(PORT, '127.0.0.1', () => {
   tick();
 });
 
-const stop = async () => { await shutdown(); process.exit(0); };
+const stop = async () => { flushJobs(); await shutdown(); flushJobs(); process.exit(0); };
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);

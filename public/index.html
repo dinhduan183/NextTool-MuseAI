@@ -181,6 +181,7 @@
   .tabs button { border:none; background:transparent; color:var(--mut); padding:5px 11px; border-radius:8px; font-weight:500; }
   .tabs button.on { background:var(--text); color:#fff; }
   .tabs button .n { font-size:11px; opacity:.75; margin-left:3px; }
+  .more { text-align:center; padding:4px 0 12px; }
   .jobs { display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:16px; padding:16px; }
   .job { border:1px solid var(--line); border-radius:12px; overflow:hidden; background:#fff; display:flex; flex-direction:column; transition:box-shadow .15s; }
   .job:hover { box-shadow:0 6px 20px rgba(0,0,0,.07); }
@@ -366,6 +367,8 @@
         <label class="switch"><input type="checkbox" id="wrapPrompt"><span></span></label></div>
       <div class="setrow"><div><div class="st-t">Thông báo khi xong</div><div class="small mut">Hiện thông báo của hệ thống (kèm tiếng) khi mọi video/ảnh của một lượt tạo đã xong.</div></div>
         <label class="switch"><input type="checkbox" id="notify"><span></span></label></div>
+      <div class="setrow"><div><div class="st-t">Tự dọn mục cũ</div><div class="small mut">Tự bỏ khỏi danh sách các video/ảnh đã xong quá 7 ngày để tool chạy nhẹ. File trong <code>output/</code> vẫn giữ nguyên.</div></div>
+        <label class="switch"><input type="checkbox" id="autoPrune"><span></span></label></div>
       <div class="setrow"><div><div class="st-t">Dữ liệu của tool</div><div class="small mut">Cookie, danh sách video và ảnh tham chiếu lưu trong thư mục <code>data/</code> trên máy này.</div></div></div>
     </div>
   </section>
@@ -950,7 +953,7 @@ function renderTabs(k) {
   const pj = projJobs(k);
   const c = (s) => pj.filter((j) => j.status === s).length;
   const tabs = [['all', 'Tất cả', pj.length], ['active', 'Đang xử lý', c('queued') + c('running')], ['done', 'Hoàn thành', c('done')], ['error', 'Lỗi', c('error')]];
-  E(k, 'tabs').innerHTML = tabs.map(([f, l, n]) => `<button class="${filters[k] === f ? 'on' : ''}" onclick="filters.${k}='${f}';renderTabs('${k}');renderJobs('${k}',true)">${l}<span class="n">${n}</span></button>`).join('');
+  E(k, 'tabs').innerHTML = tabs.map(([f, l, n]) => `<button class="${filters[k] === f ? 'on' : ''}" onclick="filters.${k}='${f}';shown.${k}=PAGE;renderTabs('${k}');renderJobs('${k}',true)">${l}<span class="n">${n}</span></button>`).join('');
   E(k, 'retryErrBtn').hidden = !c('error');
 }
 const fmtVer = (v) => { const [a = 0, b = 0, c = 0] = String(v || '').split('.'); return +c ? `${a}.${b}.${c}` : `${a}.${b}`; };
@@ -999,7 +1002,7 @@ function renderStats() {
 }
 const fmtTime = (t) => { const d = new Date(t); return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) + ' ' + d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }); };
 const fileUrl = (j) => '/output/' + [j.dir, j.file].filter(Boolean).map(encodeURIComponent).join('/');
-function jobSig(j, pos) { return [j.status, j.logs?.length, j.accountName, j.error, j.file, pos].join('|'); }
+function jobSig(j, pos) { return [j.status, j.nlog, j.accountName, j.error, j.file, pos].join('|'); }
 const ICON = {
   del: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>',
   dl: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>',
@@ -1032,7 +1035,7 @@ function jobHTML(j, pos) {
   const bot = `<div class="ov-bot">${img ? `<img src="${imgUrl}">` : ''}<span>${esc(j.prompt)}</span></div>`;
   let media;
   if (j.status === 'done' && isImg) media = `<div class="media img-out"><img src="${fileUrl(j)}" loading="lazy" onload="showRes(this,'${j.id}')" onclick="zoom(this.src)" title="Bấm để xem lớn">${top}${bot}</div>`;
-  else if (j.status === 'done') media = `<div class="media"><video src="${fileUrl(j)}#t=0.5" preload="metadata" playsinline onloadedmetadata="showRes(this,'${j.id}')"></video>
+  else if (j.status === 'done') media = `<div class="media"><video data-src="${fileUrl(j)}#t=0.5" preload="metadata" playsinline onloadedmetadata="showRes(this,'${j.id}')"></video>
       ${top}<button class="play" title="Phát" onclick="playVid(this)">${ICON.play}</button>${bot}</div>`;
   else if (j.status === 'running') media = `<div class="media">${top}<div class="st"><div class="spin"></div><div>Muse đang tạo ${name}…</div><div class="small" data-since="${j.startedAt}"></div></div>${bot}</div>`;
   else if (j.status === 'queued') media = `<div class="media q">${top}<div class="st">🕒 Đang chờ tài khoản rảnh<div class="small">Thứ tự ${pos} trong hàng chờ</div></div>${bot}</div>`;
@@ -1076,9 +1079,10 @@ function playVid(btn) {
   card.classList.add('playing');
   v.play();
 }
-function showDetail(id) {
-  const j = state.jobs.find((x) => x.id === id);
+async function showDetail(id) {
+  let j = state.jobs.find((x) => x.id === id);
   if (!j) return;
+  try { j = await api('/api/jobs/' + id); } catch {}
   const isImg = j.kind === 'image';
   const took = j.startedAt && j.finishedAt ? Math.round((j.finishedAt - j.startedAt) / 1000) + ' giây' : '—';
   $('detailTitle').textContent = (isImg ? 'Chi tiết ảnh' : 'Chi tiết video') + ` #${jno(j)}${j.copy ? '.' + j.copy : ''}`;
@@ -1096,8 +1100,7 @@ function zoom(src) { $('lightImg').src = src; $('lightbox').classList.add('on');
 function visibleJobs(k) {
   return projJobs(k).filter((j) => filters[k] === 'all' || (filters[k] === 'active' ? ['queued', 'running'].includes(j.status) : j.status === filters[k]));
 }
-function batchHead(k, b, js) {
-  const all = projJobs(k).filter((j) => j.batch === b);
+function batchHead(k, b, all) {
   const c = (st) => all.filter((j) => j.status === st).length;
   const t0 = Math.min(...all.map((j) => j.createdAt));
   const parts = [`<b>${all.length} ${KIND[k].name}</b>`];
@@ -1110,10 +1113,22 @@ function batchHead(k, b, js) {
     : (c('done') ? `<button class="sm ghost" onclick="zipBatch('${k}','${b}')">⬇ Tải cả lượt (.zip)</button>` : '');
   return `<span class="g-time">🕘 ${fmtTime(t0)}</span>${parts.join('<span class="g-dot">·</span>')}<span class="sp"></span>${acts}`;
 }
+// Mỗi lần chỉ vẽ một số thẻ, bấm "Xem thêm" để hiện tiếp — tránh đơ khi danh sách quá dài.
+const PAGE = 60;
+const shown = { video: PAGE, image: PAGE }, shownProj = {};
+function moreJobs(k) { shown[k] += PAGE; renderJobs(k); }
+// Video chỉ bắt đầu tải khi thẻ sắp hiện ra màn hình.
+const vidObs = new IntersectionObserver((es) => es.forEach((e) => {
+  if (!e.isIntersecting) return;
+  const v = e.target; vidObs.unobserve(v);
+  if (v.dataset.src && !v.getAttribute('src')) v.src = v.dataset.src;
+}), { rootMargin: '400px' });
 function renderJobs(k, force) {
   const pj = projJobs(k), K = KIND[k];
+  if (shownProj[k] !== curProject) { shownProj[k] = curProject; shown[k] = PAGE; }
   const list = visibleJobs(k);
-  const queued = state.jobs.filter((j) => j.status === 'queued').slice().reverse();
+  const qpos = new Map();
+  { let n = 0; for (let i = state.jobs.length - 1; i >= 0; i--) if (state.jobs[i].status === 'queued') qpos.set(state.jobs[i].id, ++n); }
   // Thứ tự tạo thật (server trả mới nhất trước) — dùng để xếp thẻ, vì nhiều mục cùng lượt có thể trùng mốc thời gian.
   const order = new Map(state.jobs.map((j, i) => [j.id, state.jobs.length - i]));
   E(k, 'empty').hidden = list.length > 0;
@@ -1121,26 +1136,32 @@ function renderJobs(k, force) {
     ? `<div class="big">${K.icon}</div>Dự án này chưa có ${K.name} nào. Nhập Prompt ở trên rồi bấm <b>Tạo ${K.name}</b>.`
     : `<div class="big">🗂️</div>Không có ${K.name} nào trong mục này.`;
   // Gom theo lượt tạo: lượt đang chạy lên trước, còn lại mới nhất trước.
-  const groups = new Map();
+  const groups = new Map(), allByBatch = new Map();
   list.forEach((j) => { if (!groups.has(j.batch)) groups.set(j.batch, []); groups.get(j.batch).push(j); });
+  pj.forEach((j) => { if (!allByBatch.has(j.batch)) allByBatch.set(j.batch, []); allByBatch.get(j.batch).push(j); });
   const live = (js) => js.some((j) => j.status === 'running' || j.status === 'queued');
   const ordered = [...groups.entries()].sort(([, a], [, b]) => (live(b) - live(a)) || (Math.max(...b.map((j) => j.createdAt)) - Math.max(...a.map((j) => j.createdAt))));
   const box = E(k, 'jobs');
   const old = new Map([...box.querySelectorAll('.job')].map((el) => [el.dataset.id, el]));
   const oldGrp = new Map([...box.querySelectorAll('.grp')].map((el) => [el.dataset.b, el]));
-  const out = ordered.map(([b, js]) => {
-    js.sort((x, y) => (order.get(x.id) - order.get(y.id)) || (x.createdAt - y.createdAt));
-    js.forEach((j, i) => { if (!j.no) j._no = i + 1; });
+  let left = shown[k];
+  const out = [];
+  for (const [b, all] of ordered) {
+    if (left <= 0) break;
+    all.sort((x, y) => (order.get(x.id) - order.get(y.id)) || (x.createdAt - y.createdAt));
+    all.forEach((j, i) => { if (!j.no) j._no = i + 1; });
+    const js = all.slice(0, left);
+    left -= js.length;
     let g = oldGrp.get(b);
     if (!g) {
       g = document.createElement('div');
       g.className = 'grp'; g.dataset.b = b;
       g.innerHTML = '<div class="grp-h"></div><div class="grp-grid"></div>';
     }
-    const head = batchHead(k, b, js);
+    const head = batchHead(k, b, allByBatch.get(b) || all);
     if (g.firstElementChild.innerHTML !== head) g.firstElementChild.innerHTML = head;
     const cards = js.map((j) => {
-      const pos = queued.indexOf(j) + 1;
+      const pos = qpos.get(j.id) || 0;
       const sig = jobSig(j, j.status === 'queued' ? pos : 0);
       let el = old.get(j.id);
       if (!el || force || el.dataset.sig !== sig) {
@@ -1156,11 +1177,20 @@ function renderJobs(k, force) {
         if (oldBox?.querySelector('[data-res]')?.textContent) fresh.querySelector('[data-rbox]').replaceWith(oldBox);
         el = fresh;
       }
+      const v = el.querySelector('video[data-src]');
+      if (v && !v.getAttribute('src')) vidObs.observe(v);
       return el;
     });
     g.lastElementChild.replaceChildren(...cards);
-    return g;
-  });
+    out.push(g);
+  }
+  const rest = list.length - (shown[k] - Math.max(left, 0));
+  if (rest > 0) {
+    const m = document.createElement('div');
+    m.className = 'more';
+    m.innerHTML = `<button onclick="moreJobs('${k}')">Xem thêm ${Math.min(rest, PAGE)} ${K.name} (còn ${rest})</button>`;
+    out.push(m);
+  }
   box.replaceChildren(...out);
   paintSel(k);
   tickTimers();
@@ -1221,20 +1251,29 @@ $('showBrowser').onchange = () => post('/api/settings', { headless: !$('showBrow
 $('timeoutMin').onchange = () => post('/api/settings', { timeoutMin: $('timeoutMin').value });
 $('wrapPrompt').onchange = () => post('/api/settings', { wrapPrompt: $('wrapPrompt').checked }).then(() => toast('Đã lưu'));
 $('notify').onchange = () => post('/api/settings', { notify: $('notify').checked }).then(() => toast('Đã lưu'));
+$('autoPrune').onchange = () => post('/api/settings', { autoPrune: $('autoPrune').checked }).then(() => { toast('Đã lưu'); refresh(); });
 
 // ---------- Khởi tạo ----------
 function renderAll(force) {
   ensureProject(); renderProjects(); renderAccs(); renderStats(); renderBadges(); renderUpdate();
   for (const k of ['video', 'image']) { renderTabs(k); renderJobs(k, force); renderSum(k); }
 }
+let lastState = '';
 async function refresh() {
-  try { state = await api('/api/state'); } catch { return; }
+  if (document.hidden) return; // tab đang ẩn: tạm ngừng, quay lại thì làm mới ngay
+  let txt;
+  try { const r = await fetch('/api/state'); if (!r.ok) return; txt = await r.text(); } catch { return; }
+  if (txt === lastState) return; // không có gì thay đổi
+  lastState = txt;
+  try { state = JSON.parse(txt); } catch { return; }
   renderAll();
   if (document.activeElement !== $('timeoutMin')) $('timeoutMin').value = state.settings.timeoutMin;
   $('showBrowser').checked = !state.settings.headless;
   $('wrapPrompt').checked = state.settings.wrapPrompt !== false;
   $('notify').checked = state.settings.notify !== false;
+  $('autoPrune').checked = !!state.settings.autoPrune;
 }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 initWorkspace('video');
 initWorkspace('image');
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeAcc(); $('lightbox').classList.remove('on'); $('detailModal').classList.remove('on'); } });

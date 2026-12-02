@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Bản Windows đóng gói sẵn Node.js, không cần cài Node.js; file chạy Windows ổn định hơn khi tự cập nhật."
+  "changelog": "Sửa lỗi đơ khi danh sách video/ảnh quá dài: chỉ hiện 60 mục mỗi lần (bấm Xem thêm), video chỉ tải khi cuộn tới, nhật ký gọn hơn. Thêm tuỳ chọn Tự dọn mục cũ trong Cài đặt."
 }
