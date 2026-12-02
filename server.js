@@ -31,7 +31,7 @@ const MAX_ATTEMPTS = 3;
 
 let accounts = load(ACC_FILE, []);
 let jobs = load(JOB_FILE, []);
-let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0 }, load(SET_FILE, {}));
+let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0, paused: false }, load(SET_FILE, {}));
 const HIST_FILE = path.join(DATA, 'history.json');
 let history = Object.assign({ video: [], image: [] }, load(HIST_FILE, {}));
 // Job đang chạy dở khi tắt tool → đưa về hàng chờ.
@@ -210,6 +210,8 @@ async function runJob(acc, job) {
   job.startedAt = Date.now();
   job.finishedAt = null;
   job.error = null;
+  job.stopReq = false;
+  job.stopped = false;
   job.attempts = (job.attempts || 0) + 1;
   const log = (m) => {
     job.nlog = (job.nlog || 0) + 1;
@@ -227,6 +229,7 @@ async function runJob(acc, job) {
       if (acc.status === 'invalid') throw new Error(acc.lastError);
       if (acc.usage) log(`Hạn mức: đã dùng ${acc.usage.planUsed}%`);
     }
+    if (job.stopReq) throw new Error('Đã dừng');
     if (acc.status === 'exhausted') {
       log(`Tài khoản "${acc.name}" đã hết hạn mức → chuyển sang tài khoản khác`);
       requeue = true;
@@ -255,6 +258,14 @@ async function runJob(acc, job) {
     // Cập nhật hạn mức sau mỗi video.
     await readUsage(acc).catch(() => {});
   } catch (e) {
+    if (job.stopReq) {
+      // Người dùng bấm Dừng: không thử lại, không đổi trạng thái tài khoản.
+      log('Đã dừng theo yêu cầu');
+      job.status = 'error';
+      job.error = 'Đã dừng';
+      job.stopped = true;
+      await dropSession(acc);
+    } else {
     log(`Lỗi: ${e.message}`);
     if (/cookie/i.test(e.message)) {
       acc.status = 'invalid';
@@ -277,7 +288,9 @@ async function runJob(acc, job) {
         job.error = e.message;
       }
     }
+    }
   } finally {
+    job.stopReq = false;
     if (requeue) {
       if (job.attempts >= MAX_ATTEMPTS) {
         job.status = 'error';
@@ -405,6 +418,7 @@ function usable(a) {
 
 // Mỗi tài khoản chạy 1 job một lúc; nhiều tài khoản chạy song song.
 function tick() {
+  if (settings.paused) return; // tạm dừng hàng chờ: không nhận mục mới, mục đang chạy vẫn chạy tiếp
   for (const acc of accounts) {
     if (!usable(acc)) continue;
     const job = jobs.find((j) => j.status === 'queued');
@@ -679,7 +693,17 @@ app.post('/api/jobs', uploadImages, (req, res) => {
   res.json({ created: n });
 });
 
-const resetJob = (j) => (dropLog(j.id), Object.assign(j, { status: 'queued', error: null, nlog: 0, attempts: 0, accountId: null, accountName: null, finishedAt: null }));
+const resetJob = (j) => (dropLog(j.id), Object.assign(j, { status: 'queued', error: null, stopped: false, stopReq: false, nlog: 0, attempts: 0, accountId: null, accountName: null, finishedAt: null }));
+
+// Dừng 1 mục đang chạy: đóng trang Muse của tài khoản đó để ngắt lượt chờ ngay.
+app.post('/api/jobs/:id/stop', async (req, res) => {
+  const j = jobs.find((x) => x.id === req.params.id);
+  if (!j || j.status !== 'running') return res.status(400).json({ error: 'Mục này không còn đang chạy' });
+  j.stopReq = true;
+  const acc = accounts.find((a) => a.id === j.accountId);
+  if (acc) await dropSession(acc);
+  res.json({ ok: true });
+});
 
 app.post('/api/jobs/:id/retry', (req, res) => {
   const j = jobs.find((x) => x.id === req.params.id);
@@ -766,7 +790,8 @@ app.delete('/api/projects/:id', (req, res) => {
 });
 
 app.post('/api/settings', (req, res) => {
-  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB } = req.body || {};
+  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB, paused } = req.body || {};
+  if (paused !== undefined) { settings.paused = !!paused; setImmediate(tick); }
   if (headless !== undefined) settings.headless = !!headless;
   if (wrapPrompt !== undefined) settings.wrapPrompt = !!wrapPrompt;
   if (notify !== undefined) settings.notify = !!notify;

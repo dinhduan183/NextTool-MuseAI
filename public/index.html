@@ -327,6 +327,7 @@
   <div class="upd-box" id="updBox" hidden></div>
   <div class="upd-box warn" id="diskBox" hidden></div>
   <div class="side-stats" id="stats"></div>
+  <button class="side-folder" id="pauseBtn" onclick="togglePause()"></button>
   <button class="side-folder" onclick="openFolder()">📁 Thư mục output</button>
 </nav>
 
@@ -1021,14 +1022,27 @@ async function applyUpd() {
 }
 function renderStats() {
   const st = state.stats, s = [];
-  if (st.running || st.queued) s.push(`<span class="chip run">⏳ <b>${st.running}</b> đang tạo · ${st.queued} chờ</span>`);
+  if (state.settings.paused) s.push(`<span class="chip err">⏸ Đang tạm dừng · <b>${st.queued}</b> chờ</span>`);
+  if (st.running || (st.queued && !state.settings.paused)) s.push(`<span class="chip run">⏳ <b>${st.running}</b> đang tạo · ${st.queued} chờ</span>`);
   if (st.error) s.push(`<span class="chip err">⚠ <b>${st.error}</b> lỗi</span>`);
   $('stats').innerHTML = s.join('');
+  $('pauseBtn').textContent = state.settings.paused ? '▶ Chạy tiếp hàng chờ' : '⏸ Tạm dừng hàng chờ';
+  $('pauseBtn').title = state.settings.paused ? 'Cho tool nhận tiếp các mục đang chờ' : 'Không nhận thêm mục mới; mục đang tạo vẫn chạy cho xong';
+}
+function togglePause() {
+  const p = !state.settings.paused;
+  post('/api/settings', { paused: p }).then(() => { toast(p ? 'Đã tạm dừng — mục đang tạo vẫn chạy cho xong' : 'Đã chạy tiếp hàng chờ'); refresh(true); });
+}
+async function stopJob(id) {
+  if (!(await askConfirm('Dừng mục đang tạo?', 'Tool ngừng chờ Muse và đánh dấu mục là "Đã dừng" (bấm Thử lại để chạy lại). Lượt đã gửi sang Muse vẫn có thể bị tính vào hạn mức.'))) return;
+  try { await api(`/api/jobs/${id}/stop`, { json: {} }); toast('Đã dừng'); } catch (e) { toast(e.message, true); }
+  refresh(true);
 }
 const fmtTime = (t) => { const d = new Date(t); return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) + ' ' + d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }); };
 const fileUrl = (j) => '/output/' + [j.dir, j.file].filter(Boolean).map(encodeURIComponent).join('/');
 function jobSig(j, pos) { return [j.status, j.nlog, j.accountName, j.error, j.file, pos].join('|'); }
 const ICON = {
+  stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
   del: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>',
   dl: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>',
   folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
@@ -1047,6 +1061,7 @@ function jobHTML(j, pos) {
   const imgUrl = img ? `/uploads/${encodeURIComponent(img.file)}` : '';
   const ib = (cls, icon, title, on) => `<button class="ib ${cls}" title="${title}" onclick="${on}">${ICON[icon]}</button>`;
   const acts = [];
+  if (j.status === 'running') acts.push(ib('del', 'stop', `Dừng tạo ${name}`, `stopJob('${j.id}')`));
   if (j.status !== 'running') acts.push(ib('del', 'del', `Xoá khỏi danh sách (file ${name} vẫn giữ)`, `delJob('${j.id}')`));
   if (j.status === 'done') {
     acts.push(`<a href="${fileUrl(j)}" download>${ib('', 'dl', `Tải ${name}`, '')}</a>`);
@@ -1056,7 +1071,7 @@ function jobHTML(j, pos) {
   }
   if (j.status === 'error') acts.push(ib('', 'redo', 'Thử lại', `retry('${j.id}')`));
   acts.push(ib('', 'info', 'Xem chi tiết: prompt, ảnh gốc, nhật ký', `showDetail('${j.id}')`));
-  const top = `<div class="ov-top"><span class="pill ${JCLS[j.status]}">${JS[j.status]}</span><div class="acts">${acts.join('')}</div></div>`;
+  const top = `<div class="ov-top"><span class="pill ${JCLS[j.status]}">${j.stopped ? 'Đã dừng' : JS[j.status]}</span><div class="acts">${acts.join('')}</div></div>`;
   const bot = `<div class="ov-bot">${img ? `<img src="${imgUrl}">` : ''}<span>${esc(j.prompt)}</span></div>`;
   let media;
   if (j.status === 'done' && isImg) media = `<div class="media img-out"><img src="${fileUrl(j)}" loading="lazy" onload="showRes(this,'${j.id}')" onclick="zoom(this.src)" title="Bấm để xem lớn">${top}${bot}</div>`;
@@ -1064,6 +1079,7 @@ function jobHTML(j, pos) {
       ${top}<button class="play" title="Phát" onclick="playVid(this)">${ICON.play}</button>${bot}</div>`;
   else if (j.status === 'running') media = `<div class="media">${top}<div class="st"><div class="spin"></div><div>Muse đang tạo ${name}…</div><div class="small" data-since="${j.startedAt}"></div></div>${bot}</div>`;
   else if (j.status === 'queued') media = `<div class="media q">${top}<div class="st">🕒 Đang chờ tài khoản rảnh<div class="small">Thứ tự ${pos} trong hàng chờ</div></div>${bot}</div>`;
+  else if (j.stopped) media = `<div class="media e">${top}<div class="st">⏹ Đã dừng<div class="small">Bấm Thử lại để chạy lại</div></div>${bot}</div>`;
   else media = `<div class="media e">${top}<div class="st">⚠️ Không tạo được ${name}<div class="err-msg">${esc(j.error || '')}</div></div>${bot}</div>`;
   const [rw, rh] = RSHAPE[j.ratio] || [14, 14];
   return `<div class="job" data-id="${j.id}">${media}
@@ -1115,7 +1131,7 @@ async function showDetail(id) {
     <div class="lbl">Prompt</div><div style="white-space:pre-wrap">${esc(j.prompt)}</div>
     ${j.images?.length ? `<div class="lbl">Ảnh gốc</div>${j.images.map((i) => `<img class="detail-img" src="/uploads/${encodeURIComponent(i.file)}" onclick="zoom(this.src)">`).join(' ')}` : ''}
     <div class="lbl">Thông tin</div>
-    <div class="small">Trạng thái: <b>${JS[j.status]}</b> · Tài khoản: <b>${esc(j.accountName || '—')}</b> · Tỉ lệ: <b>${esc(j.ratio || 'Tự động')}</b>${isImg ? '' : ` · Thời lượng: <b>${esc(j.duration || '—')}s</b>`}<br>
+    <div class="small">Trạng thái: <b>${j.stopped ? 'Đã dừng' : JS[j.status]}</b> · Tài khoản: <b>${esc(j.accountName || '—')}</b> · Tỉ lệ: <b>${esc(j.ratio || 'Tự động')}</b>${isImg ? '' : ` · Thời lượng: <b>${esc(j.duration || '—')}s</b>`}<br>
     Tạo lúc ${fmtTime(j.createdAt)} · thời gian tạo: ${took}${j.file ? `<br>File: <code>${esc([j.dir, j.file].filter(Boolean).join('/'))}</code>` : ''}</div>
     ${j.error ? `<div class="acc-err">⚠ ${esc(j.error)}</div>` : ''}
     ${j.logs?.length ? `<div class="lbl">Nhật ký</div><pre style="font-size:12px;white-space:pre-wrap;background:var(--soft);border-radius:8px;padding:8px 10px;max-height:220px;overflow:auto;margin:0">${esc(j.logs.join('\n'))}</pre>` : ''}`;
