@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Sửa lỗi đơ khi danh sách video/ảnh quá dài: chỉ hiện 60 mục mỗi lần (bấm Xem thêm), video chỉ tải khi cuộn tới, nhật ký gọn hơn. Thêm tuỳ chọn Tự dọn mục cũ trong Cài đặt."
+  "changelog": "Bật sẵn tuỳ chọn Tự dọn mục cũ: tự bỏ khỏi danh sách các video/ảnh đã xong quá 7 ngày (file vẫn giữ nguyên). Mục đang chờ, đang tạo hoặc lỗi không bị dọn."
 }
