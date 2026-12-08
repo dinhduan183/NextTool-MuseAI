@@ -7,7 +7,7 @@ const { execFile, spawn } = require('child_process');
 const os = require('os');
 const IS_WIN = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
-const { MuseSession, parseCookies, shutdown, loginInteractive } = require('./muse');
+const { MuseSession, parseCookies, shutdown, loginInteractive, openAccountBrowser } = require('./muse');
 
 const PORT = process.env.PORT || 3456;
 const ROOT = __dirname;
@@ -623,6 +623,22 @@ app.post('/api/accounts/:id/check', (req, res) => {
   if (busy.has(acc.id)) return res.status(409).json({ error: 'Tài khoản đang bận' });
   checkAccount(acc);
   res.json({ ok: true });
+});
+
+// Mở trình duyệt của tài khoản (cửa sổ riêng, đã đăng nhập). Đóng cửa sổ → lưu cookie mới.
+const browserOpen = new Set(); // accountId đang mở cửa sổ
+app.post('/api/accounts/:id/browser', (req, res) => {
+  const acc = accounts.find((a) => a.id === req.params.id);
+  if (!acc) return res.status(404).end();
+  if (browserOpen.has(acc.id)) return res.status(409).json({ error: 'Cửa sổ của tài khoản này đang mở rồi' });
+  browserOpen.add(acc.id);
+  res.json({ ok: true });
+  openAccountBrowser(acc.cookie)
+    .then((cookie) => {
+      if (cookie && accounts.includes(acc)) { acc.cookie = cookie; saveAcc(); }
+    })
+    .catch((e) => console.error('Mở trình duyệt lỗi:', e.message))
+    .finally(() => browserOpen.delete(acc.id));
 });
 
 app.post('/api/accounts/check-all', (req, res) => {

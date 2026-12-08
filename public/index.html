@@ -501,6 +501,7 @@ function renderAccs() {
         <span class="sp"></span>
         <button class="sm ghost" ${a.busy ? 'disabled' : ''} onclick="post('/api/accounts/${a.id}/check').then(refresh)">↻ Kiểm tra</button>
         ${a.status === 'invalid' ? `<button class="sm" ${a.busy ? 'disabled' : ''} onclick="loginAcc('${a.id}')">🔑 Đăng nhập lại</button>` : ''}
+        <button class="sm ghost" onclick="post('/api/accounts/${a.id}/browser').then((r) => r && toast('Đã mở trình duyệt muse.ai của tài khoản'))" title="Mở cửa sổ muse.ai đã đăng nhập sẵn. Đóng cửa sổ thì tool lưu lại cookie mới.">🌐 Mở</button>
         <button class="sm ghost" onclick="openAcc('${a.id}')">Sửa</button>
         <button class="sm ghost" ${a.busy ? 'disabled' : ''} onclick="delAcc('${a.id}')">Xoá</button>
       </div></div>`;

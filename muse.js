@@ -371,4 +371,29 @@ async function loginInteractive({ timeoutMs = 10 * 60000 } = {}) {
   }
 }
 
-module.exports = { MuseSession, parseCookies, parseUsage, shutdown, loginInteractive };
+// Mở cửa sổ Chromium thật đã nạp sẵn cookie của tài khoản để người dùng tự dùng muse.ai.
+// Trả về cookie mới nhất (JSON) khi người dùng đóng cửa sổ, hoặc null nếu không lấy được.
+async function openAccountBrowser(cookieRaw) {
+  const b = await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] });
+  let last = null;
+  try {
+    const ctx = await b.newContext({ viewport: null, locale: 'vi-VN', userAgent: USER_AGENT });
+    await ctx.addCookies(parseCookies(cookieRaw));
+    const page = await ctx.newPage();
+    await page.goto(MUSE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+    // Cửa sổ đóng thì không đọc cookie được nữa → chụp lại định kỳ khi còn mở.
+    while (b.isConnected() && ctx.pages().length > 0) {
+      const all = await ctx.cookies().catch(() => null);
+      if (all) {
+        const mine = all.filter((c) => /muse\.ai$/.test(c.domain.replace(/^\./, '')));
+        if (mine.some((c) => c.name === 'hatch_sess')) last = mine;
+      }
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  } finally {
+    await b.close().catch(() => {});
+  }
+  return last && JSON.stringify(last.map((c) => ({ ...c, expirationDate: c.expires > 0 ? c.expires : undefined })));
+}
+
+module.exports = { MuseSession, parseCookies, parseUsage, shutdown, loginInteractive, openAccountBrowser };
