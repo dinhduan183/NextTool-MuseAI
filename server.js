@@ -28,6 +28,21 @@ const save = (f, v) => fs.writeFileSync(f, JSON.stringify(v, null, 2));
 const USAGE_TTL = 30 * 60 * 1000; // kiểm tra lại hạn mức nếu số liệu cũ hơn 30 phút
 const EXHAUSTED_RECHECK = 6 * 60 * 60 * 1000; // tài khoản hết hạn mức: 6 tiếng thử lại 1 lần
 const MAX_ATTEMPTS = 3;
+const LIMIT_BLOCK = 24 * 60 * 60 * 1000; // tài khoản bị Muse giới hạn: khoá 24 tiếng rồi tự mở lại
+
+// Muse từ chối vì lý do của tài khoản (không phải do prompt) → khoá tài khoản, không giao thêm mục.
+// Trả về 'region' (không hỗ trợ vùng/quốc gia), 'limit' (bị giới hạn lượt tạo) hoặc null.
+function blockReason(msg) {
+  if (!/^Muse không tạo/.test(msg || '')) return null;
+  if (/khu vực|vùng|quốc gia|region|country/i.test(msg)) return 'region';
+  if (/giới hạn|hết lượt|lượt tạo|thử lại sau|ngày mai|24 ?(giờ|h)|limit|quota|try again later|tomorrow/i.test(msg)) return 'limit';
+  return null;
+}
+function unblock(acc) {
+  delete acc.block;
+  acc.status = acc.usage ? (acc.usage.exhausted ? 'exhausted' : 'ok') : 'new';
+  acc.lastError = null;
+}
 
 let accounts = load(ACC_FILE, []);
 let jobs = load(JOB_FILE, []);
@@ -58,7 +73,7 @@ jobs.forEach((j) => {
   const cnt = {};
   jobs.forEach((j) => { if (!j.no) j.no = cnt[j.batch] = (cnt[j.batch] || 0) + 1; });
 }
-accounts.forEach((a) => { if (a.status === 'checking') a.status = a.usage ? 'ok' : 'new'; });
+accounts.forEach((a) => { if (a.status === 'checking') a.status = a.block ? 'limited' : a.usage ? 'ok' : 'new'; });
 
 // Dự án: mỗi dự án có danh sách video và thư mục output riêng.
 const PROJ_FILE = path.join(DATA, 'projects.json');
@@ -149,8 +164,9 @@ const sessions = new Map(); // accountId -> MuseSession
 const busy = new Set(); // accountId đang chạy job hoặc đang kiểm tra
 
 const publicAcc = (a) => ({
-  id: a.id, name: a.name, enabled: a.enabled, status: a.status, lastError: a.lastError,
+  id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, status: a.status, lastError: a.lastError,
   done: a.done || 0, busy: busy.has(a.id), usage: a.usage || null,
+  block: a.block ? { ...a.block, until: a.block.reason === 'limit' ? a.block.at + LIMIT_BLOCK : null } : null, lastOkAt: a.lastOkAt || null,
   running: jobs.find((j) => j.status === 'running' && j.accountId === a.id)?.id || null,
 });
 
@@ -182,6 +198,7 @@ async function readUsage(acc) {
   const s = getSession(acc);
   try {
     acc.usage = await s.readUsage();
+    if (acc.block) { acc.status = 'limited'; return; } // đang bị khoá: giữ nguyên lỗi
     acc.status = acc.usage.exhausted ? 'exhausted' : 'ok';
     acc.lastError = acc.usage.exhausted ? 'Đã hết hạn mức sử dụng' : null;
   } catch (e) {
@@ -251,9 +268,11 @@ async function runJob(acc, job) {
     job.status = 'done';
     job.file = path.basename(r.file);
     job.size = r.size;
+    delete acc.block;
     acc.status = 'ok';
     acc.lastError = null;
     acc.done = (acc.done || 0) + 1;
+    acc.lastOkAt = Date.now();
     log(`Xong: ${job.file} (${(r.size / 1048576).toFixed(1)} MB)`);
     // Cập nhật hạn mức sau mỗi video.
     await readUsage(acc).catch(() => {});
@@ -272,6 +291,15 @@ async function runJob(acc, job) {
       acc.lastError = e.message;
       await dropSession(acc);
       requeue = true; // để tài khoản khác làm
+    } else if (blockReason(e.message)) {
+      // Lỗi do tài khoản (bị giới hạn / không hỗ trợ vùng) → khoá tài khoản, mục này chuyển cho tài khoản khác.
+      const reason = blockReason(e.message);
+      acc.block = { reason, at: Date.now(), msg: e.message };
+      acc.status = 'limited';
+      acc.lastError = e.message;
+      log(`Tài khoản "${acc.name}" ${reason === 'region' ? 'không được hỗ trợ ở vùng/quốc gia này' : 'bị giới hạn lượt tạo'} → khoá tài khoản, chuyển sang tài khoản khác`);
+      job.attempts--; // không tính là 1 lần thử của mục
+      requeue = true;
     } else {
       // Không ra video: xem có phải do hết hạn mức không.
       if (e.timeout) {
@@ -408,6 +436,10 @@ async function writeZip(out, files) {
 
 function usable(a) {
   if (!a.enabled || busy.has(a.id) || a.status === 'invalid') return false;
+  if (a.block) {
+    if (a.block.reason === 'limit' && Date.now() - a.block.at > LIMIT_BLOCK) { unblock(a); saveAcc(); }
+    else return false;
+  }
   if (a.status === 'exhausted') {
     // Thử kiểm tra lại định kỳ, có thể hạn mức đã được đặt lại.
     if (!a.usage || Date.now() - a.usage.checkedAt > EXHAUSTED_RECHECK) checkAccount(a);
@@ -553,13 +585,13 @@ const diskInfo = () => {
 app.post('/api/disk/measure', async (req, res) => { await measureDisk(); res.json(diskInfo()); });
 
 app.post('/api/accounts', (req, res) => {
-  const { name, cookie } = req.body || {};
+  const { name, cookie, group } = req.body || {};
   try {
     if (!parseCookies(cookie).length) throw new Error('Không đọc được cookie nào');
   } catch (e) {
     return res.status(400).json({ error: 'Cookie sai định dạng: ' + e.message });
   }
-  const acc = { id: crypto.randomUUID(), name: name || `Tài khoản ${accounts.length + 1}`, cookie, enabled: true, status: 'new', done: 0 };
+  const acc = { id: crypto.randomUUID(), name: name || `Tài khoản ${accounts.length + 1}`, group: (group || '').trim(), cookie, enabled: true, status: 'new', done: 0 };
   accounts.push(acc);
   saveAcc();
   checkAccount(acc); // kiểm tra ngay cookie + hạn mức
@@ -571,7 +603,7 @@ app.post('/api/accounts', (req, res) => {
 let loginBusy = false;
 app.post('/api/accounts/login', async (req, res) => {
   if (loginBusy) return res.status(409).json({ error: 'Đang có 1 cửa sổ đăng nhập mở rồi' });
-  const { id, name } = req.body || {};
+  const { id, name, group } = req.body || {};
   const acc = id ? accounts.find((a) => a.id === id) : null;
   if (id && !acc) return res.status(404).json({ error: 'Không tìm thấy tài khoản' });
   if (acc && busy.has(acc.id)) return res.status(409).json({ error: 'Tài khoản đang bận, thử lại sau' });
@@ -580,12 +612,13 @@ app.post('/api/accounts/login', async (req, res) => {
     const cookie = await loginInteractive();
     if (acc) {
       if (name && name.trim()) acc.name = name.trim();
+      if (group !== undefined) acc.group = String(group).trim();
       acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null;
       await dropSession(acc);
       saveAcc(); checkAccount(acc); tick();
       return res.json(publicAcc(acc));
     }
-    const a = { id: crypto.randomUUID(), name: (name && name.trim()) || `Tài khoản ${accounts.length + 1}`, cookie, enabled: true, status: 'new', done: 0 };
+    const a = { id: crypto.randomUUID(), name: (name && name.trim()) || `Tài khoản ${accounts.length + 1}`, group: (group || '').trim(), cookie, enabled: true, status: 'new', done: 0 };
     accounts.push(a);
     saveAcc(); checkAccount(a);
     res.json(publicAcc(a));
@@ -599,8 +632,9 @@ app.post('/api/accounts/login', async (req, res) => {
 app.patch('/api/accounts/:id', async (req, res) => {
   const acc = accounts.find((a) => a.id === req.params.id);
   if (!acc) return res.status(404).end();
-  const { name, cookie, enabled } = req.body || {};
+  const { name, cookie, enabled, group } = req.body || {};
   if (name !== undefined && name.trim()) acc.name = name.trim();
+  if (group !== undefined) acc.group = String(group).trim();
   if (enabled !== undefined) acc.enabled = !!enabled;
   if (cookie) {
     if (busy.has(acc.id)) return res.status(409).json({ error: 'Tài khoản đang bận, thử lại sau' });
@@ -639,6 +673,27 @@ app.post('/api/accounts/:id/browser', (req, res) => {
     })
     .catch((e) => console.error('Mở trình duyệt lỗi:', e.message))
     .finally(() => browserOpen.delete(acc.id));
+});
+
+// Bỏ khoá tài khoản bị giới hạn / không hỗ trợ vùng (người dùng tự mở lại).
+app.post('/api/accounts/:id/unblock', (req, res) => {
+  const acc = accounts.find((a) => a.id === req.params.id);
+  if (!acc) return res.status(404).end();
+  unblock(acc);
+  saveAcc();
+  tick();
+  res.json(publicAcc(acc));
+});
+
+// Bật/tắt cả nhóm. Body: { group, enabled }. group '' = các tài khoản chưa xếp nhóm.
+app.post('/api/accounts/group', (req, res) => {
+  const { group = '', enabled } = req.body || {};
+  const g = String(group).trim();
+  const list = accounts.filter((a) => (a.group || '') === g);
+  list.forEach((a) => { a.enabled = !!enabled; });
+  saveAcc();
+  tick();
+  res.json({ ok: true, count: list.length });
 });
 
 app.post('/api/accounts/check-all', (req, res) => {

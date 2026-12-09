@@ -84,6 +84,18 @@
   .page-acts { margin-left:auto; display:flex; gap:8px; }
   #accs { display:grid; grid-template-columns:repeat(auto-fill,minmax(310px,1fr)); gap:14px; }
   #accs .acc { margin:0; padding:14px 16px; }
+  .grp-box { grid-column:1/-1; padding:12px; border-radius:14px; background:var(--gb); border:1px solid var(--gc); border-left:5px solid var(--gc); }
+  .grp-box .grp-cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(310px,1fr)); gap:14px; }
+  .grp { display:flex; align-items:center; gap:10px; margin-bottom:10px; padding:0 2px; }
+  .grp-box.off .grp { opacity:.6; }
+  .grp-name { color:var(--gc); }
+  .grp-fold { cursor:pointer; user-select:none; display:flex; align-items:center; gap:10px; flex:1; }
+  .grp-fold::before { content:'▾'; color:var(--gc); font-size:14px; width:12px; transition:transform .15s; }
+  .grp-box.fold .grp-fold::before { transform:rotate(-90deg); }
+  .grp-box.fold .grp { margin-bottom:0; }
+  .grp-box.fold .grp-cards { display:none; }
+  .grp-name { font-weight:700; font-size:14px; }
+  .grp-cnt { font-size:12px; color:var(--mut); }
   #accs .empty-acc { grid-column:1/-1; background:#fff; border:1px dashed var(--line2); border-radius:var(--r); padding:40px; }
   .set-card { max-width:760px; padding:6px 20px; }
   .set-card .setrow { padding:16px 0; gap:24px; }
@@ -108,7 +120,7 @@
   .pill.ok { background:var(--ok-soft); color:var(--ok); }
   .pill.busy, .pill.checking { background:var(--warn-soft); color:var(--warn); }
   .pill.busy::before, .pill.checking::before { animation:blink 1s infinite; }
-  .pill.invalid, .pill.exhausted { background:var(--err-soft); color:var(--err); }
+  .pill.invalid, .pill.exhausted, .pill.limited { background:var(--err-soft); color:var(--err); }
   .pill.new, .pill.off { background:var(--gray-soft); color:var(--mut); }
   @keyframes blink { 50% { opacity:.25; } }
   .usage { margin-top:9px; }
@@ -387,6 +399,9 @@
     <div class="small mut">Cookie chỉ lưu trên máy này (thư mục <code>data/</code>), không gửi đi đâu khác.</div>
     <div class="lbl" style="margin-top:14px">Tên gợi nhớ</div>
     <input type="text" id="accName" placeholder="VD: Tài khoản chính">
+    <div class="lbl">Nhóm</div>
+    <input type="text" id="accGroup" list="accGroups" placeholder="VD: Nhóm 1 — để trống nếu không xếp nhóm">
+    <datalist id="accGroups"></datalist>
     <div class="lbl">Cách 1 — Đăng nhập trên tool</div>
     <button id="accLoginBtn" class="login-btn" onclick="loginAcc()">🔑 Đăng nhập muse.ai</button>
     <div class="small mut" id="accLoginNote">Mở cửa sổ muse.ai để bạn đăng nhập. Đăng nhập xong, tool tự lấy cookie và đóng cửa sổ. Mật khẩu chỉ gõ trên trang muse.ai, tool không lưu.</div>
@@ -454,13 +469,27 @@ function toast(msg, err) {
 // ---------- Tài khoản ----------
 const ST = {
   ok: ['ok', 'Sẵn sàng'], busy: ['busy', 'Đang tạo video'], checking: ['checking', 'Đang kiểm tra'],
-  invalid: ['invalid', 'Cookie lỗi'], exhausted: ['exhausted', 'Hết hạn mức'], new: ['new', 'Chưa kiểm tra'], off: ['off', 'Đã tắt'],
+  invalid: ['invalid', 'Cookie lỗi'], limit: ['limited', 'Bị giới hạn'], region: ['limited', 'Không hỗ trợ vùng'], exhausted: ['exhausted', 'Hết hạn mức'], new: ['new', 'Chưa kiểm tra'], off: ['off', 'Đã tắt'],
 };
 function accState(a) {
   if (a.status === 'checking') return ST.checking;
   if (a.running) return ST.busy;
+  if (a.block) return ST[a.block.reason] || ST.limit;
   if (!a.enabled) return ST.off;
   return ST[a.status] || ST.new;
+}
+// 10:02 08/12/2026
+function fmtFull(t) {
+  const d = new Date(t), p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())} ${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear()}`;
+}
+function blockMsg(a) {
+  const b = a.block;
+  const last = a.lastOkAt ? `lần tạo thành công cuối lúc ${fmtFull(a.lastOkAt)}` : 'chưa tạo thành công lần nào';
+  const head = b.reason === 'region'
+    ? `Lỗi không hỗ trợ vùng/quốc gia, ${last}`
+    : `Lỗi giới hạn 24h, ${last}. Tự mở lại lúc ${fmtFull(b.until)}`;
+  return `<div class="acc-err" title="${esc(b.msg || '')}">⚠ ${head}.</div>`;
 }
 function ago(t) {
   const s = Math.round((Date.now() - t) / 1000);
@@ -469,13 +498,38 @@ function ago(t) {
   if (s < 86400) return Math.round(s / 3600) + ' giờ trước';
   return Math.round(s / 86400) + ' ngày trước';
 }
+// Màu từng nhóm: [màu viền/chữ, màu nền khối]
+const GRP_COLORS = [['#3a5bd9', '#eef1fc'], ['#1e8e4f', '#e8f6ee'], ['#d9822b', '#fdf2e6'], ['#9b4dca', '#f5ecfb'], ['#cf3c3c', '#fcecec'], ['#138a9e', '#e6f5f7'], ['#b8860b', '#fbf5e3'], ['#d6458a', '#fcebf3']];
+// Nhóm đang thu gọn, nhớ trên máy này
+const folded = new Set(JSON.parse(localStorage.getItem('tm_folded') || '[]'));
+function toggleFold(g) {
+  folded.has(g) ? folded.delete(g) : folded.add(g);
+  localStorage.setItem('tm_folded', JSON.stringify([...folded]));
+  renderAccs();
+}
 function renderAccs() {
   const el = $('accs');
   if (!state.accounts.length) {
     el.innerHTML = `<div class="empty-acc">Chưa có tài khoản nào.<br>Bấm <b>+ Thêm</b> để dán cookie muse.ai.</div>`;
     return;
   }
-  el.innerHTML = state.accounts.map((a, i) => {
+  const no = new Map(state.accounts.map((a, i) => [a.id, i + 1]));
+  const groups = [...new Set(state.accounts.map((a) => a.group || ''))]
+    .sort((x, y) => (x === '') - (y === '') || x.localeCompare(y, 'vi', { numeric: true }));
+  const showHead = groups.length > 1 || groups[0] !== '';
+  el.innerHTML = groups.map((g, gi) => {
+    const list = state.accounts.filter((a) => (a.group || '') === g);
+    const on = list.filter((a) => a.enabled).length;
+    if (!showHead) return list.map((a) => accCard(a, no.get(a.id))).join('');
+    const [gc, gb] = g ? GRP_COLORS[gi % GRP_COLORS.length] : ['#8a8f98', '#f4f5f7'];
+    const head = `<div class="grp">
+      <label class="switch" title="${on === list.length ? 'Cả nhóm đang bật — bấm để tắt cả nhóm' : 'Bấm để bật cả nhóm'}"><input type="checkbox" ${on === list.length ? 'checked' : ''} onchange="api('/api/accounts/group',{json:{group:${esc(JSON.stringify(g))},enabled:this.checked}}).then(refresh)"><span></span></label>
+      <span class="grp-fold" title="Bấm để thu gọn / mở rộng" onclick="toggleFold(${esc(JSON.stringify(g))})"><span class="grp-name">${g ? esc(g) : 'Chưa xếp nhóm'}</span>
+      <span class="grp-cnt">${on}/${list.length} tài khoản đang bật</span></span></div>`;
+    return `<div class="grp-box ${on ? '' : 'off'} ${folded.has(g) ? 'fold' : ''}" style="--gc:${gc};--gb:${gb}">${head}<div class="grp-cards">${list.map((a) => accCard(a, no.get(a.id))).join('')}</div></div>`;
+  }).join('');
+}
+function accCard(a, n) {
     const [cls, label] = accState(a);
     const u = a.usage;
     let usage = '';
@@ -492,20 +546,20 @@ function renderAccs() {
     } else if (a.status !== 'checking') {
       usage = `<div class="small mut" style="margin-top:6px">Chưa có thông tin hạn mức — bấm “Kiểm tra”.</div>`;
     }
-    const err = a.lastError && (a.status === 'invalid' || a.status === 'exhausted' || !u) ? `<div class="acc-err">⚠ ${esc(a.lastError)}</div>` : '';
+    const err = a.block ? blockMsg(a) : a.lastError && (a.status === 'invalid' || a.status === 'exhausted' || !u) ? `<div class="acc-err">⚠ ${esc(a.lastError)}</div>` : '';
     return `<div class="acc ${a.enabled ? '' : 'off'}">
-      <div class="acc-top"><span class="acc-no">${i + 1}</span><span class="acc-name" title="${esc(a.name)}">${esc(a.name)}</span><span class="pill ${cls}">${label}</span></div>
+      <div class="acc-top"><span class="acc-no">${n}</span><span class="acc-name" title="${esc(a.name)}">${esc(a.name)}</span><span class="pill ${cls}">${label}</span></div>
       ${usage}${err}
       <div class="acc-acts">
         <label class="switch" title="${a.enabled ? 'Đang bật — bấm để tạm tắt' : 'Đang tắt — bấm để bật'}"><input type="checkbox" ${a.enabled ? 'checked' : ''} onchange="api('/api/accounts/${a.id}',{method:'PATCH',json:{enabled:this.checked}}).then(refresh)"><span></span></label>
         <span class="sp"></span>
         <button class="sm ghost" ${a.busy ? 'disabled' : ''} onclick="post('/api/accounts/${a.id}/check').then(refresh)">↻ Kiểm tra</button>
+        ${a.block ? `<button class="sm" onclick="post('/api/accounts/${a.id}/unblock').then(refresh)" title="Cho tài khoản này nhận mục mới trở lại">🔓 Mở khoá</button>` : ''}
         ${a.status === 'invalid' ? `<button class="sm" ${a.busy ? 'disabled' : ''} onclick="loginAcc('${a.id}')">🔑 Đăng nhập lại</button>` : ''}
         <button class="sm ghost" onclick="post('/api/accounts/${a.id}/browser').then((r) => r && toast('Đã mở trình duyệt muse.ai của tài khoản'))" title="Mở cửa sổ muse.ai đã đăng nhập sẵn. Đóng cửa sổ thì tool lưu lại cookie mới.">🌐 Mở</button>
         <button class="sm ghost" onclick="openAcc('${a.id}')">Sửa</button>
         <button class="sm ghost" ${a.busy ? 'disabled' : ''} onclick="delAcc('${a.id}')">Xoá</button>
       </div></div>`;
-  }).join('');
 }
 function checkAll() { post('/api/accounts/check-all').then(() => { toast('Đang kiểm tra tất cả tài khoản…'); refresh(); }); }
 async function delAcc(id) {
@@ -518,6 +572,8 @@ function openAcc(id) {
   const a = state.accounts.find((x) => x.id === id);
   $('accTitle').textContent = a ? 'Sửa tài khoản' : 'Thêm tài khoản';
   $('accName').value = a ? a.name : '';
+  $('accGroup').value = a ? a.group || '' : '';
+  $('accGroups').innerHTML = [...new Set(state.accounts.map((x) => x.group).filter(Boolean))].map((g) => `<option value="${esc(g)}">`).join('');
   $('accCookie').value = '';
   $('accCookie').placeholder = a ? 'Để trống nếu không đổi cookie' : 'Dán JSON export từ Cookie-Editor, hoặc chuỗi "name=value; name2=value2"';
   $('accMsg').textContent = '';
@@ -536,7 +592,7 @@ async function loginAcc(id) {
   if (fromModal) { btn.disabled = true; btn.textContent = '⏳ Đang chờ bạn đăng nhập trong cửa sổ muse.ai… (đóng cửa sổ để huỷ)'; $('accMsg').textContent = ''; }
   else toast('Đã mở cửa sổ muse.ai — đăng nhập xong tool tự lưu');
   try {
-    await api('/api/accounts/login', { json: { id: id || undefined, name: fromModal ? $('accName').value.trim() : undefined } });
+    await api('/api/accounts/login', { json: { id: id || undefined, name: fromModal ? $('accName').value.trim() : undefined, group: fromModal ? $('accGroup').value.trim() : undefined } });
     loginWaiting = false;
     if (fromModal) closeAcc();
     toast('Đăng nhập xong, đang kiểm tra hạn mức…');
@@ -551,7 +607,7 @@ async function loginAcc(id) {
 }
 async function saveAcc() {
   try {
-    const body = { name: $('accName').value.trim() };
+    const body = { name: $('accName').value.trim(), group: $('accGroup').value.trim() };
     if ($('accCookie').value.trim()) body.cookie = $('accCookie').value.trim();
     if (!editId && !body.cookie) throw new Error('Chưa dán cookie');
     if (editId) await api('/api/accounts/' + editId, { method: 'PATCH', json: body });
@@ -831,7 +887,7 @@ function renderSum(k) {
     if (off.length) warn.push(`Ảnh ${off.join(', ')} khác tỉ lệ ${f.ratio} đã chọn — khi tạo video từ ảnh, Muse giữ tỉ lệ của ảnh gốc nên video có thể không ra ${f.ratio}.`);
   }
   if (missing && missing.length) warn.push(`Ảnh số ${missing.join(', ')} chưa có Prompt — nhập Prompt riêng hoặc Prompt chung, nếu không các ảnh này sẽ bị bỏ qua.`);
-  if (n && !state.accounts.some((a) => a.enabled && a.status !== 'invalid')) warn.push(`Chưa có tài khoản nào dùng được — ${name} sẽ nằm chờ cho tới khi thêm tài khoản.`);
+  if (n && !state.accounts.some((a) => a.enabled && !a.block && a.status !== 'invalid')) warn.push(`Chưa có tài khoản nào dùng được — ${name} sẽ nằm chờ cho tới khi thêm tài khoản.`);
   E(k, 'formWarn').innerHTML = warn.map((w) => `<div class="warnbox">${esc(w)}</div>`).join('');
 }
 
@@ -1248,16 +1304,16 @@ function renderBadges() {
   nb.textContent = state.accounts.length ? `${ready}/${state.accounts.length}` : '';
   nb.className = 'badge';
   // Số đỏ: tài khoản bị lỗi cần kiểm tra (cookie lỗi).
-  const nErr = state.accounts.filter((a) => a.status === 'invalid').length;
+  const nErr = state.accounts.filter((a) => a.status === 'invalid' || a.block).length;
   $('nb-accerr').textContent = nErr; $('nb-accerr').hidden = !nErr;
-  $('nb-accerr').title = nErr ? `${nErr} tài khoản bị lỗi cookie cần kiểm tra` : '';
+  $('nb-accerr').title = nErr ? `${nErr} tài khoản bị lỗi (cookie lỗi, bị giới hạn hoặc không hỗ trợ vùng)` : '';
   // Dải cảnh báo: không còn tài khoản nào dùng được.
-  const usableN = state.accounts.filter((a) => a.enabled && a.status !== 'invalid' && a.status !== 'exhausted').length;
+  const usableN = state.accounts.filter((a) => a.enabled && !a.block && a.status !== 'invalid' && a.status !== 'exhausted').length;
   const waiting = state.stats.queued;
   for (const k of ['video', 'image']) {
     const el = $('noacc-' + k);
     el.hidden = usableN > 0;
-    if (!usableN) el.innerHTML = `⚠ ${state.accounts.length ? 'Không còn tài khoản khả dụng' : 'Chưa có tài khoản nào'}${waiting ? ` — ${waiting} mục đang chờ` : ''}<button class="sm" onclick="go('accounts')">Sang trang Tài khoản</button>`;
+    if (!usableN) el.innerHTML = `⚠ ${state.accounts.length ? 'Không còn tài khoản khả dụng' : 'Chưa có tài khoản nào'}${waiting ? ` — hàng chờ đang dừng, ${waiting} mục đang chờ. Bật nhóm/tài khoản khác để chạy tiếp` : ''}<button class="sm" onclick="go('accounts')">Sang trang Tài khoản</button>`;
   }
   for (const k of ['video', 'image']) {
     const act = state.stats.active[k];

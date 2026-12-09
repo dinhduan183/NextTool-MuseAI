@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "1.3.5",
+  "version": "1.3.6",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Thêm nút 🌐 Mở ở mỗi tài khoản: mở cửa sổ muse.ai đã đăng nhập sẵn, đóng cửa sổ thì tool lưu lại cookie mới."
+  "changelog": "Gộp tài khoản theo nhóm: bật/tắt cả nhóm, mỗi nhóm một khối màu, thu gọn/mở rộng được. Tài khoản bị Muse giới hạn hoặc không hỗ trợ vùng sẽ tự khoá, không nhận thêm mục; thẻ tài khoản báo lỗi kèm lần tạo thành công cuối."
 }
