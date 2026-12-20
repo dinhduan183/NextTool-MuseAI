@@ -132,11 +132,28 @@ class MuseSession {
     await this.page.waitForTimeout(2000);
   }
 
+  // Muse đôi khi mở hộp thoại (thông báo, giới thiệu…) có lớp phủ che ô chat → bấm Esc để đóng.
+  // Không đóng được thì báo lỗi kèm nội dung hộp thoại, không tự bấm nút nào trong đó.
+  async dismissDialogs(log) {
+    const overlay = this.page.locator('[data-slot="dialog-overlay"][data-state="open"], [role="dialog"][data-state="open"]');
+    if (!(await overlay.count())) return;
+    for (let i = 0; i < 3 && (await overlay.count()); i++) {
+      await this.page.keyboard.press('Escape').catch(() => {});
+      await this.page.waitForTimeout(1000);
+    }
+    if (await overlay.count()) {
+      const text = await this.page.locator('[role="dialog"]').first().innerText({ timeout: 2000 }).catch(() => '');
+      throw new Error(`Muse đang mở một hộp thoại che ô chat, bấm Esc không đóng được: ${text.replace(/\s+/g, ' ').trim().slice(0, 300) || '(không đọc được nội dung)'}`);
+    }
+    log?.('Đã đóng hộp thoại của Muse đang che ô chat');
+  }
+
   // Gửi prompt, xác nhận ô nhập đã được xoá (tin đã đi); thử lại tối đa 3 lần.
   async sendPrompt(prompt, log) {
     const box = this.page.locator(INPUT_SEL).first();
     for (let attempt = 1; attempt <= 3; attempt++) {
-      await box.click();
+      await this.dismissDialogs(log);
+      await box.click({ timeout: 10000 });
       await box.fill('');
       await this.page.keyboard.insertText(prompt);
       await this.page.waitForTimeout(500);
@@ -227,6 +244,15 @@ class MuseSession {
       const videos = [...document.querySelectorAll('video')]
         .filter((v) => outside(v) && after(v) && (v.currentSrc || v.src) && v.readyState >= 1 && v.duration > 0)
         .map((v) => v.currentSrc || v.src);
+      // Muse chỉ hiện ảnh xem trước, rê chuột vào mới gắn thẻ <video> → đánh dấu các ô video chưa có thẻ đó để rê chuột vào.
+      document.querySelectorAll('[data-tm-hover]').forEach((e) => e.removeAttribute('data-tm-hover'));
+      let pending = 0;
+      document.querySelectorAll('[data-testid="hatch-chat-attachment-presentation-video"]').forEach((a) => {
+        if (outside(a) && after(a) && !a.querySelector('video')) {
+          a.setAttribute('data-tm-hover', '1');
+          pending++;
+        }
+      });
       // Ảnh Muse tạo ra: nằm trong nút "Mở hình ảnh đã tạo …" (ảnh tham chiếu mình tải lên không có nhãn này).
       const images = [...document.querySelectorAll('img')]
         .filter((i) => {
@@ -243,7 +269,7 @@ class MuseSession {
         const t = n.textContent.trim();
         if (t && after(n) && n.parentElement && outside(n.parentElement) && n.parentElement.offsetParent !== null) parts.push(t);
       }
-      return { videos, images, reply: parts.join(' ').slice(-4000) };
+      return { videos, images, pending, reply: parts.join(' ').slice(-4000) };
     }, marker);
   }
 
@@ -285,8 +311,12 @@ class MuseSession {
         if (!marked && Date.now() > markDeadline) break;
         if (!marked) continue;
       }
-      const { videos, images: imgs, reply } = await this.videosAfterMarker(marker);
+      const { videos, images: imgs, pending, reply } = await this.videosAfterMarker(marker);
       const media = kind === 'image' ? imgs : videos;
+      if (kind !== 'image' && !media.length && pending) {
+        await page.locator('[data-tm-hover]').last().hover({ timeout: 5000 }).catch(() => {});
+        continue; // lượt sau (3 giây nữa) thẻ <video> đã được gắn và tải xong
+      }
       if (reply && reply !== lastReply) {
         lastReply = reply;
         this.lastReply = reply;

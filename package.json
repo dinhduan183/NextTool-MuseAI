@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "1.3.6",
+  "version": "1.4.0",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Gộp tài khoản theo nhóm: bật/tắt cả nhóm, mỗi nhóm một khối màu, thu gọn/mở rộng được. Tài khoản bị Muse giới hạn hoặc không hỗ trợ vùng sẽ tự khoá, không nhận thêm mục; thẻ tài khoản báo lỗi kèm lần tạo thành công cuối."
+  "changelog": "Nhận lại được video từ Muse: Muse vừa đổi giao diện, video chỉ tải khi rê chuột vào nên tool đứng chờ mãi; nay tool tự rê chuột vào để lấy video. Khi Muse mở hộp thoại che ô chat, tool tự bấm Esc để đóng rồi mới gửi prompt. Lưới video trở lại nhiều cột."
 }
