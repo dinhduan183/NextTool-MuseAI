@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Đăng nhập hàng loạt: thêm nhiều tài khoản một lượt theo dòng \"email | mật khẩu | link OTP\", bấm Đăng nhập hàng loạt là tool mở trình duyệt, tự điền email, tự lấy mã OTP từ link (hoặc dùng mật khẩu), tự đóng popup, xác nhận đã đăng nhập rồi lưu cookie. Tối đa 3 cửa sổ cùng lúc."
+  "changelog": "Số luồng tối đa (Cài đặt): chỉ cho chừng ấy tài khoản chạy cùng lúc, tài khoản nào bị khoá thì lấy tài khoản khác vào. Tài khoản bị khoá thì tự đóng trình duyệt. Chọn nhiều và xoá hàng loạt tài khoản."
 }

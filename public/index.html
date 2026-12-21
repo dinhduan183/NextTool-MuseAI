@@ -18,6 +18,7 @@
   button { cursor:pointer; border:1px solid var(--line2); background:#fff; border-radius:8px; padding:6px 12px; transition:background .12s, border-color .12s; }
   button:hover { background:var(--soft); }
   button:disabled { opacity:.45; cursor:default; }
+  button.danger { color:#c0392b; border-color:#e8b4ad; }
   button.primary { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; }
   button.primary:hover { filter:brightness(1.07); }
   button.ghost { border-color:transparent; background:transparent; color:var(--mut); }
@@ -114,6 +115,9 @@
   .acc { border:1px solid var(--line); border-radius:10px; padding:11px 12px; margin-bottom:10px; background:#fff; }
   .acc.off { opacity:.55; }
   .acc-top { display:flex; align-items:center; gap:8px; }
+  .acc-sel { width:16px; height:16px; margin:0; flex:none; cursor:pointer; accent-color:var(--acc); }
+  .acc.picked { outline:2px solid var(--acc); outline-offset:-1px; }
+  .sel-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 12px; margin-bottom:12px; border:1px solid var(--line); border-radius:10px; background:#f7f9ff; position:sticky; top:0; z-index:5; }
   .acc-name { font-weight:600; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .pill { font-size:11px; font-weight:600; padding:2px 8px; border-radius:20px; white-space:nowrap; display:inline-flex; align-items:center; gap:5px; }
   .pill::before { content:''; width:6px; height:6px; border-radius:50%; background:currentColor; }
@@ -356,8 +360,12 @@
     <div class="page-h"><div><h1>Tài khoản</h1><p>Mỗi tài khoản là 1 cookie muse.ai. Các tài khoản chạy song song, mỗi tài khoản 1 video một lúc.</p></div>
       <div class="page-acts"><button id="checkAllBtn" onclick="checkAll()" title="Kiểm tra cookie và hạn mức của tất cả tài khoản">↻ Kiểm tra tất cả</button>
       <button id="loginAllBtn" hidden onclick="loginAll()" title="Mở trình duyệt và tự đăng nhập các tài khoản chưa đăng nhập được (có email kèm mật khẩu hoặc link OTP)">🔑 Đăng nhập hàng loạt</button>
+      <button id="selModeBtn" onclick="toggleSelMode()" title="Chọn nhiều tài khoản để xoá một lần">☑ Chọn nhiều</button>
       <button id="bulkBtn" hidden onclick="openBulk()">📋 Thêm nhiều tài khoản</button>
       <button class="primary" onclick="openAcc()">+ Thêm tài khoản</button></div></div>
+    <div class="sel-bar" id="selBar" hidden><b id="selCount">Đã chọn 0</b><span class="sp" style="flex:1"></span>
+      <button class="sm" onclick="accSelAll(true)">Chọn tất cả</button><button class="sm" onclick="accSelAll(false)">Bỏ chọn</button>
+      <button class="sm danger" id="selDelBtn" onclick="delSelected()">🗑 Xoá đã chọn</button><button class="sm ghost" onclick="toggleSelMode()">Xong</button></div>
     <div id="accs"></div>
   </section>
 
@@ -376,6 +384,8 @@
         <div style="display:flex;gap:8px;flex:none"><button id="updCheckBtn" onclick="checkUpd()">↻ Kiểm tra bản mới</button><button class="primary" id="updApplyBtn" onclick="applyUpd()" hidden>Cập nhật</button></div></div>
       <div class="setrow"><div><div class="st-t">Hiện trình duyệt khi chạy</div><div class="small mut">Mở cửa sổ Chrome để xem tool thao tác trên muse.ai. Tắt để chạy ngầm (nhẹ máy hơn).</div></div>
         <label class="switch"><input type="checkbox" id="showBrowser"><span></span></label></div>
+      <div class="setrow"><div><div class="st-t">Số luồng tối đa</div><div class="small mut">Số tài khoản chạy cùng lúc. VD có 10 tài khoản, để 5 thì chỉ 5 tài khoản chạy; tài khoản nào bị khoá/hết hạn mức thì lấy tài khoản khác vào. Để 0 là dùng tất cả.</div></div>
+        <div class="num-unit"><input type="number" id="maxThreads" min="0" max="100"><span class="small mut">luồng</span></div></div>
       <div class="setrow"><div><div class="st-t">Thời gian chờ tối đa mỗi lượt tạo</div><div class="small mut">Quá thời gian này mà Muse chưa trả video/ảnh thì báo lỗi (hoặc chuyển tài khoản nếu hết hạn mức).</div></div>
         <div class="num-unit"><input type="number" id="timeoutMin" min="1" max="60"><span class="small mut">phút</span></div></div>
       <div class="setrow"><div><div class="st-t">Thư mục lưu video và ảnh</div><div class="small mut">Mỗi dự án một thư mục con trong <code>output/</code>.</div><div class="small mut" id="diskInfo">…</div></div>
@@ -525,8 +535,33 @@ function toggleFold(g) {
   localStorage.setItem('tm_folded', JSON.stringify([...folded]));
   renderAccs();
 }
+let accSelMode = false;
+const accSel = new Set();
+function toggleSelMode() {
+  accSelMode = !accSelMode; accSel.clear();
+  $('selModeBtn').classList.toggle('primary', accSelMode);
+  renderAccs();
+}
+function pickAcc(id, on) { on ? accSel.add(id) : accSel.delete(id); renderAccs(); }
+function accSelAll(on) { accSel.clear(); if (on) state.accounts.forEach((a) => accSel.add(a.id)); renderAccs(); }
+async function delSelected() {
+  const ids = [...accSel];
+  if (!ids.length) return toast('Chưa chọn tài khoản nào', true);
+  const busyN = state.accounts.filter((a) => accSel.has(a.id) && a.busy).length;
+  if (!(await askConfirm(`Xoá ${ids.length} tài khoản đã chọn?`, 'Cookie và thông tin đăng nhập của các tài khoản này sẽ bị xoá khỏi tool.' + (busyN ? ` ${busyN} tài khoản đang chạy sẽ được bỏ qua.` : '')))) return;
+  try {
+    const r = await api('/api/accounts/delete', { json: { ids } });
+    accSel.clear();
+    toast(`Đã xoá ${r.deleted} tài khoản` + (r.skipped ? ` · bỏ qua ${r.skipped} tài khoản đang chạy` : ''), !!r.skipped);
+    refresh();
+  } catch (e) { toast(e.message, true); }
+}
 function renderAccs() {
   const el = $('accs');
+  for (const id of [...accSel]) if (!state.accounts.some((a) => a.id === id)) accSel.delete(id);
+  $('selBar').hidden = !accSelMode;
+  $('selCount').textContent = `Đã chọn ${accSel.size}/${state.accounts.length}`;
+  $('selDelBtn').disabled = !accSel.size;
   $('loginAllBtn').hidden = $('bulkBtn').hidden = !state.autoLogin; // tắt khi autologin.js vắng mặt hoặc ENABLED = false
   if (!state.accounts.length) {
     el.innerHTML = `<div class="empty-acc">Chưa có tài khoản nào.<br>Bấm <b>+ Thêm</b> để dán cookie muse.ai.</div>`;
@@ -567,8 +602,8 @@ function accCard(a, n) {
     }
     if (a.status === 'login') usage = `<div class="small mut" style="margin-top:6px">⏳ ${esc(a.loginMsg || 'Đang đăng nhập…')}</div>`;
     const err = a.block ? blockMsg(a) : a.lastError && (a.status === 'invalid' || a.status === 'exhausted' || !u) ? `<div class="acc-err">⚠ ${esc(a.lastError)}</div>` : '';
-    return `<div class="acc ${a.enabled ? '' : 'off'}">
-      <div class="acc-top"><span class="acc-no">${n}</span><span class="acc-name" title="${esc(a.name)}">${esc(a.name)}</span><span class="pill ${cls}">${label}</span></div>
+    return `<div class="acc ${a.enabled ? '' : 'off'} ${accSelMode && accSel.has(a.id) ? 'picked' : ''}">
+      <div class="acc-top">${accSelMode ? `<input type="checkbox" class="acc-sel" ${accSel.has(a.id) ? 'checked' : ''} onchange="pickAcc('${a.id}',this.checked)">` : ''}<span class="acc-no">${n}</span><span class="acc-name" title="${esc(a.name)}">${esc(a.name)}</span><span class="pill ${cls}">${label}</span></div>
       ${usage}${err}
       <div class="acc-acts">
         <label class="switch" title="${a.enabled ? 'Đang bật — bấm để tạm tắt' : 'Đang tắt — bấm để bật'}"><input type="checkbox" ${a.enabled ? 'checked' : ''} onchange="api('/api/accounts/${a.id}',{method:'PATCH',json:{enabled:this.checked}}).then(refresh)"><span></span></label>
@@ -1366,6 +1401,7 @@ function renderBadges() {
   }
 }
 $('showBrowser').onchange = () => post('/api/settings', { headless: !$('showBrowser').checked }).then(() => toast('Áp dụng cho lượt tạo tiếp theo'));
+$('maxThreads').onchange = () => post('/api/settings', { maxThreads: $('maxThreads').value }).then(() => { toast('Đã lưu'); refresh(true); });
 $('timeoutMin').onchange = () => post('/api/settings', { timeoutMin: $('timeoutMin').value });
 $('warnOutputGB').onchange = () => post('/api/settings', { warnOutputGB: $('warnOutputGB').value }).then(() => { toast('Đã lưu'); refresh(true); });
 $('wrapPrompt').onchange = () => post('/api/settings', { wrapPrompt: $('wrapPrompt').checked }).then(() => toast('Đã lưu'));
@@ -1391,6 +1427,7 @@ async function refresh(force) {
   loaded = new Map();
   for (const k of ['video', 'image']) for (const g of state.view[k].batches) for (const j of g.jobs) loaded.set(j.id, j);
   renderAll();
+  if (document.activeElement !== $('maxThreads')) $('maxThreads').value = state.settings.maxThreads || 0;
   if (document.activeElement !== $('timeoutMin')) $('timeoutMin').value = state.settings.timeoutMin;
   if (document.activeElement !== $('warnOutputGB')) $('warnOutputGB').value = state.settings.warnOutputGB || 0;
   $('showBrowser').checked = !state.settings.headless;

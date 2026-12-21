@@ -46,7 +46,7 @@ function unblock(acc) {
 
 let accounts = load(ACC_FILE, []);
 let jobs = load(JOB_FILE, []);
-let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0, paused: false }, load(SET_FILE, {}));
+let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0, paused: false, maxThreads: 0 }, load(SET_FILE, {}));
 const HIST_FILE = path.join(DATA, 'history.json');
 let history = Object.assign({ video: [], image: [] }, load(HIST_FILE, {}));
 // Job đang chạy dở khi tắt tool → đưa về hàng chờ.
@@ -304,6 +304,7 @@ async function runJob(acc, job) {
       log(`Tài khoản "${acc.name}" ${reason === 'region' ? 'không được hỗ trợ ở vùng/quốc gia này' : 'bị giới hạn lượt tạo'} → khoá tài khoản, chuyển sang tài khoản khác`);
       job.attempts--; // không tính là 1 lần thử của mục
       requeue = true;
+      await dropSession(acc); // tài khoản bị khoá thì đóng trình duyệt, không để chạy ngầm
     } else {
       // Không ra video: xem có phải do hết hạn mức không.
       if (e.timeout) {
@@ -455,11 +456,16 @@ function usable(a) {
 // Mỗi tài khoản chạy 1 job một lúc; nhiều tài khoản chạy song song.
 function tick() {
   if (settings.paused) return; // tạm dừng hàng chờ: không nhận mục mới, mục đang chạy vẫn chạy tiếp
+  // Số luồng tối đa (0 = không giới hạn): chỉ dùng chừng ấy tài khoản cùng lúc, tài khoản nào bị khoá thì lấy tài khoản kế tiếp.
+  const max = settings.maxThreads || 0;
+  let running = jobs.filter((j) => j.status === 'running').length;
   for (const acc of accounts) {
+    if (max && running >= max) return;
     if (!usable(acc)) continue;
     const job = jobs.find((j) => j.status === 'queued');
     if (!job) return;
     runJob(acc, job);
+    running++;
   }
 }
 setInterval(tick, 60000);
@@ -721,6 +727,17 @@ app.post('/api/accounts/check-all', (req, res) => {
   res.json({ ok: true });
 });
 
+// Xoá nhiều tài khoản một lúc. Tài khoản đang bận thì bỏ qua.
+app.post('/api/accounts/delete', async (req, res) => {
+  const ids = new Set((req.body && req.body.ids) || []);
+  const del = accounts.filter((a) => ids.has(a.id) && !busy.has(a.id));
+  for (const a of del) await dropSession(a);
+  const gone = new Set(del.map((a) => a.id));
+  accounts = accounts.filter((a) => !gone.has(a.id));
+  saveAcc();
+  res.json({ deleted: del.length, skipped: ids.size - del.length });
+});
+
 app.delete('/api/accounts/:id', async (req, res) => {
   if (busy.has(req.params.id)) return res.status(409).json({ error: 'Tài khoản đang bận' });
   const acc = accounts.find((a) => a.id === req.params.id);
@@ -881,13 +898,14 @@ app.delete('/api/projects/:id', (req, res) => {
 });
 
 app.post('/api/settings', (req, res) => {
-  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB, paused } = req.body || {};
+  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB, paused, maxThreads } = req.body || {};
   if (paused !== undefined) { settings.paused = !!paused; setImmediate(tick); }
   if (headless !== undefined) settings.headless = !!headless;
   if (wrapPrompt !== undefined) settings.wrapPrompt = !!wrapPrompt;
   if (notify !== undefined) settings.notify = !!notify;
   if (autoPrune !== undefined) { settings.autoPrune = !!autoPrune; pruneOld(); }
   if (warnOutputGB !== undefined) settings.warnOutputGB = Math.max(0, Math.min(100000, Math.round(+warnOutputGB) || 0));
+  if (maxThreads !== undefined) { settings.maxThreads = Math.max(0, Math.min(100, Math.round(+maxThreads) || 0)); setImmediate(tick); }
   if (timeoutMin) settings.timeoutMin = Math.max(1, Math.min(60, +timeoutMin));
   save(SET_FILE, settings);
   res.json(settings);
