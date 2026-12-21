@@ -47,11 +47,31 @@ async function closePopups(page) {
 // Tự đăng nhập muse.ai bằng email + mật khẩu và/hoặc link lấy OTP, trong cửa sổ Chromium hiện lên màn hình.
 // Bước nào tool không tự làm được thì cửa sổ vẫn mở để người dùng làm tiếp; vào được ô chat là xong.
 // Trả về cookie (JSON). log(msg) báo tiến độ.
-async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 5 * 60000 }) {
+// Xếp cửa sổ thứ `slot` trong `slots` cửa sổ cạnh nhau theo chiều ngang, không đè lên nhau.
+async function placeWindow(page, slot, slots) {
+  const scr = await page.evaluate(() => ({ x: screen.availLeft || 0, y: screen.availTop || 0, w: screen.availWidth, h: screen.availHeight })).catch(() => null);
+  if (!scr) return;
+  const w = Math.floor(scr.w / slots);
+  const cdp = await page.context().newCDPSession(page);
+  const { windowId } = await cdp.send('Browser.getWindowForTarget');
+  await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } }).catch(() => {});
+  await cdp.send('Browser.setWindowBounds', { windowId, bounds: { left: scr.x + slot * w, top: scr.y, width: w, height: scr.h } });
+  await cdp.detach().catch(() => {});
+}
+
+// Meta bắt xác minh "Confirm you're human" (trang checkpoint) → tool không tự vượt qua, đóng và báo lỗi.
+const CHECKPOINT_TEXT = /Confirm you.?re human|Xác nhận bạn là người|xác minh bạn là người/i;
+async function isCheckpoint(page) {
+  if (/\/checkpoints?\//i.test(page.url())) return true;
+  return page.getByText(CHECKPOINT_TEXT).first().isVisible().catch(() => false);
+}
+
+async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 5 * 60000, slot = 0, slots = 1 }) {
   const b = await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] });
   try {
     const ctx = await b.newContext({ viewport: null, locale: 'vi-VN', userAgent: USER_AGENT });
     const page = await ctx.newPage();
+    await placeWindow(page, slot, slots).catch(() => {});
     const closed = () => !b.isConnected() || page.isClosed();
     const otpPage = otpUrl ? await ctx.newPage() : null;
     let lastStamp = '';
@@ -167,6 +187,7 @@ async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 
         await page.waitForTimeout(3000);
         continue;
       }
+      if (await isCheckpoint(page)) throw new Error('Meta bắt xác minh tài khoản (checkpoint “Confirm you\'re human”) — tài khoản cần được xác minh thủ công');
       await page.waitForTimeout(1500);
     }
     throw new Error('Hết thời gian chờ đăng nhập (có thể Muse hỏi thêm bước khác — xem cửa sổ)');
@@ -226,15 +247,18 @@ function install(app, deps) {
   const LOGIN_PARALLEL = 3;
   const loginQueue = [];
   let loginRunning = 0;
+  const freeSlots = new Set(Array.from({ length: LOGIN_PARALLEL }, (_, i) => i)); // vị trí cửa sổ trên màn hình
   function pumpLogin() {
     while (loginRunning < LOGIN_PARALLEL && loginQueue.length) {
       const acc = loginQueue.shift();
       if (!A().includes(acc)) continue;
+      const slot = Math.min(...freeSlots);
+      freeSlots.delete(slot);
       loginRunning++;
       busy.add(acc.id);
       acc.status = 'login'; acc.lastError = null; acc.loginMsg = 'Đang mở trình duyệt…';
       tick();
-      autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; } })
+      autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; }, slot, slots: LOGIN_PARALLEL })
         .then(async (cookie) => {
           acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null;
           await dropSession(acc);
@@ -244,6 +268,7 @@ function install(app, deps) {
         .then((ok) => {
           acc.loginMsg = null;
           busy.delete(acc.id);
+          freeSlots.add(slot);
           loginRunning--;
           saveAcc();
           if (ok) checkAccount(acc); else tick();

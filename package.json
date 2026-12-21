@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Số luồng tối đa (Cài đặt): chỉ cho chừng ấy tài khoản chạy cùng lúc, tài khoản nào bị khoá thì lấy tài khoản khác vào. Tài khoản bị khoá thì tự đóng trình duyệt. Chọn nhiều và xoá hàng loạt tài khoản."
+  "changelog": "Đăng nhập hàng loạt: các cửa sổ đăng nhập (tối đa 3 cùng lúc) tự xếp cạnh nhau, không đè lên nhau. Tài khoản bị Meta bắt xác minh (checkpoint \"Confirm you're human\") thì tự đóng trình duyệt và báo lỗi."
 }
