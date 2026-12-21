@@ -426,4 +426,4 @@ async function openAccountBrowser(cookieRaw) {
   return last && JSON.stringify(last.map((c) => ({ ...c, expirationDate: c.expires > 0 ? c.expires : undefined })));
 }
 
-module.exports = { MuseSession, parseCookies, parseUsage, shutdown, loginInteractive, openAccountBrowser };
+module.exports = { MuseSession, parseCookies, parseUsage, shutdown, loginInteractive, openAccountBrowser, MUSE_URL, INPUT_SEL, USER_AGENT };

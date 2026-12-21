@@ -73,7 +73,10 @@ jobs.forEach((j) => {
   const cnt = {};
   jobs.forEach((j) => { if (!j.no) j.no = cnt[j.batch] = (cnt[j.batch] || 0) + 1; });
 }
-accounts.forEach((a) => { if (a.status === 'checking') a.status = a.block ? 'limited' : a.usage ? 'ok' : 'new'; });
+accounts.forEach((a) => {
+  if (a.status === 'checking') a.status = a.block ? 'limited' : a.usage ? 'ok' : 'new';
+  if (a.status === 'login') { a.status = 'invalid'; a.lastError = 'Đăng nhập bị ngắt giữa chừng'; a.loginMsg = null; }
+});
 
 // Dự án: mỗi dự án có danh sách video và thư mục output riêng.
 const PROJ_FILE = path.join(DATA, 'projects.json');
@@ -168,6 +171,7 @@ const publicAcc = (a) => ({
   done: a.done || 0, busy: busy.has(a.id), usage: a.usage || null,
   block: a.block ? { ...a.block, until: a.block.reason === 'limit' ? a.block.at + LIMIT_BLOCK : null } : null, lastOkAt: a.lastOkAt || null,
   running: jobs.find((j) => j.status === 'running' && j.accountId === a.id)?.id || null,
+  email: a.email || '', hasPass: !!a.password, hasOtp: !!a.otpUrl, loginMsg: a.loginMsg || null,
 });
 
 function buildPrompt(j) {
@@ -435,7 +439,7 @@ async function writeZip(out, files) {
 }
 
 function usable(a) {
-  if (!a.enabled || busy.has(a.id) || a.status === 'invalid') return false;
+  if (!a.enabled || busy.has(a.id) || a.status === 'invalid' || a.status === 'login') return false;
   if (a.block) {
     if (a.block.reason === 'limit' && Date.now() - a.block.at > LIMIT_BLOCK) { unblock(a); saveAcc(); }
     else return false;
@@ -524,7 +528,7 @@ app.get('/api/state', (req, res) => {
   const flt = (v) => (v in FILTERS ? v : 'all');
   res.json({
     accounts: accounts.map(publicAcc), projects: projects.map((p) => ({ ...p, counts: pc.get(p.id) })), project: pid,
-    stats, settings, history, platform: process.platform, update, disk: diskInfo(),
+    stats, settings, history, platform: process.platform, update, disk: diskInfo(), autoLogin: autoLoginOn,
     view: { video: buildView(pid, 'video', flt(q.vf), lim(q.vn), qpos), image: buildView(pid, 'image', flt(q.if), lim(q.in), qpos) },
   });
 });
@@ -629,11 +633,27 @@ app.post('/api/accounts/login', async (req, res) => {
   }
 });
 
+// Tự đăng nhập bằng email / mật khẩu / link OTP: toàn bộ nằm trong autologin.js.
+// Tắt tạm: đặt ENABLED = false trong file đó. Bỏ hẳn hoặc thay cơ chế khác: xoá/thay file đó, phần còn lại của tool vẫn chạy.
+let autoLoginOn = false;
+try {
+  const al = require('./autologin');
+  if (al.ENABLED) {
+    al.install(app, { getAccounts: () => accounts, saveAcc, busy, tick, dropSession, checkAccount });
+    autoLoginOn = true;
+  }
+} catch (e) {
+  if (e.code !== 'MODULE_NOT_FOUND') console.error('Không nạp được autologin.js:', e.message);
+}
+
 app.patch('/api/accounts/:id', async (req, res) => {
   const acc = accounts.find((a) => a.id === req.params.id);
   if (!acc) return res.status(404).end();
-  const { name, cookie, enabled, group } = req.body || {};
+  const { name, cookie, enabled, group, email, password, otpUrl } = req.body || {};
   if (name !== undefined && name.trim()) acc.name = name.trim();
+  if (email !== undefined) acc.email = String(email).trim();
+  if (password !== undefined) acc.password = String(password);
+  if (otpUrl !== undefined) acc.otpUrl = String(otpUrl).trim();
   if (group !== undefined) acc.group = String(group).trim();
   if (enabled !== undefined) acc.enabled = !!enabled;
   if (cookie) {

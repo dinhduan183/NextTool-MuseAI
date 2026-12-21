@@ -1,0 +1,265 @@
+// Tự đăng nhập muse.ai bằng email + mật khẩu và/hoặc link lấy mã OTP — tách riêng khỏi phần còn lại của tool.
+//
+// • Tạm tắt tính năng: đặt ENABLED = false (khởi động lại tool). Các nút "Thêm nhiều tài khoản" và
+//   "Đăng nhập hàng loạt" sẽ ẩn; nút đăng nhập trên thẻ tài khoản quay về kiểu tự đăng nhập bằng tay.
+// • Bỏ hẳn hoặc đổi cơ chế khác: xoá / thay file này. server.js chỉ gọi install(app, deps) nếu file có mặt và ENABLED = true.
+//
+// Thông tin đăng nhập (email, mật khẩu, link OTP) lưu cùng cookie trong data/accounts.json trên máy này.
+
+const ENABLED = true;
+
+const crypto = require('crypto');
+const { chromium } = require('playwright');
+const { MUSE_URL, INPUT_SEL, USER_AGENT } = require('./muse');
+
+// Đọc mã OTP mới nhất trên trang lấy mã (VD otp.haiproxy.top/read?...). Trang dựng bằng JS nên phải mở bằng trình duyệt.
+// Trả về { code, stamp } — stamp là dòng "Use code … · giờ" để biết mã đã đổi chưa.
+async function readOtp(page, url) {
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  for (let i = 0; i < 10; i++) {
+    await page.waitForTimeout(1000);
+    const r = await page.evaluate(() => {
+      const t = document.body.innerText;
+      const box = document.querySelector('#otpBox');
+      const code = (box && (box.textContent.match(/\b\d{6}\b/) || [])[0]) || (t.match(/\b(\d{6})\b/) || [])[1] || null;
+      const stamp = (t.match(/Use code[^\n]*/i) || [])[0] || code || '';
+      return { code, stamp };
+    });
+    if (r.code) return r;
+  }
+  return { code: null, stamp: '' };
+}
+
+// Đóng các popup Muse hay hiện sau khi đăng nhập (giới thiệu, "Kết nối với Muse"…): bấm Esc, rồi nút X/Đóng nếu còn.
+async function closePopups(page) {
+  const open = page.locator('[role="dialog"][data-state="open"], [data-slot="dialog-overlay"][data-state="open"]');
+  for (let i = 0; i < 4; i++) {
+    await page.waitForTimeout(1500); // popup thường hiện trễ một chút
+    if (!(await open.count().catch(() => 0))) return;
+    await page.keyboard.press('Escape').catch(() => {});
+    await page.waitForTimeout(800);
+    if (!(await open.count().catch(() => 0))) continue;
+    const x = page.locator('[role="dialog"] button[aria-label="Đóng"], [role="dialog"] button[aria-label="Close"]').first();
+    await x.click({ timeout: 2000 }).catch(() => {});
+  }
+}
+
+// Tự đăng nhập muse.ai bằng email + mật khẩu và/hoặc link lấy OTP, trong cửa sổ Chromium hiện lên màn hình.
+// Bước nào tool không tự làm được thì cửa sổ vẫn mở để người dùng làm tiếp; vào được ô chat là xong.
+// Trả về cookie (JSON). log(msg) báo tiến độ.
+async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 5 * 60000 }) {
+  const b = await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] });
+  try {
+    const ctx = await b.newContext({ viewport: null, locale: 'vi-VN', userAgent: USER_AGENT });
+    const page = await ctx.newPage();
+    const closed = () => !b.isConnected() || page.isClosed();
+    const otpPage = otpUrl ? await ctx.newPage() : null;
+    let lastStamp = '';
+    if (otpPage) {
+      lastStamp = (await readOtp(otpPage, otpUrl).catch(() => ({}))).stamp || ''; // mã cũ, để không dùng nhầm
+      await page.bringToFront();
+    }
+
+    log('Mở muse.ai, nhập email');
+    // Không chờ "networkidle": Muse luôn giữ kết nối mở nên sẽ phải chờ hết giờ. Ô email hiện là gõ ngay.
+    await page.goto(MUSE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+    const emailBox = page.locator('input[autocomplete~="username"], input[placeholder*="email" i]').first();
+    const codeBox = page.locator('input[autocomplete="one-time-code"]').first();
+    const passBox = page.locator('input[type="password"]').first();
+    const chat = page.locator(INPUT_SEL).first();
+    const nextScreen = () => Promise.any([codeBox, passBox, chat].map((l) => l.waitFor({ state: 'visible', timeout: 8000 }))).then(() => true, () => false);
+    await emailBox.waitFor({ state: 'visible', timeout: 30000 });
+    // Trang vừa hiện có thể xoá ô / bỏ qua Enter khi chưa tải xong script → gõ, kiểm tra, chưa qua bước sau thì gõ lại.
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      if (closed()) throw new Error('Đã đóng cửa sổ đăng nhập');
+      if (!(await emailBox.isVisible().catch(() => false))) break; // đã sang bước sau
+      if ((await emailBox.inputValue().catch(() => '')) !== email) {
+        await emailBox.click();
+        await emailBox.fill('');
+        await emailBox.pressSequentially(email, { delay: 30 });
+        await page.waitForTimeout(800);
+        if ((await emailBox.inputValue().catch(() => '')) !== email) continue;
+      }
+      await emailBox.press('Enter');
+      if (await nextScreen()) break;
+      log(`Muse chưa nhận email, thử lại (${attempt}/4)`);
+    }
+    let passTyped = false, switchTried = false;
+    const usedCodes = new Set();
+    const end = Date.now() + timeoutMs;
+
+    while (Date.now() < end) {
+      if (closed()) throw new Error('Đã đóng cửa sổ đăng nhập');
+      const cookies = await ctx.cookies().catch(() => []);
+      if ((await chat.isVisible().catch(() => false)) && cookies.some((c) => c.name === 'hatch_sess')) {
+        log('Đã vào trang chat, đóng các popup');
+        await closePopups(page);
+        // Xác nhận: tải lại trang mà vẫn vào thẳng ô chat (không quay về màn hình đăng nhập) là đăng nhập thật.
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+        const ok = await chat.waitFor({ state: 'visible', timeout: 20000 }).then(() => true, () => false);
+        if (!ok || (await emailBox.isVisible().catch(() => false))) throw new Error('Tải lại trang thì Muse đòi đăng nhập lại — chưa lưu được phiên đăng nhập');
+        await closePopups(page);
+        log('Đã xác nhận đăng nhập, lưu cookie và đóng trình duyệt');
+        const all = (await ctx.cookies()).filter((c) => /muse\.ai$/.test(c.domain.replace(/^\./, '')));
+        return JSON.stringify(all.map((c) => ({ ...c, expirationDate: c.expires > 0 ? c.expires : undefined })));
+      }
+
+      // Màn hình nhập mật khẩu
+      if (password && !passTyped && (await passBox.isVisible().catch(() => false))) {
+        log('Nhập mật khẩu');
+        passTyped = true;
+        await passBox.fill(password, { timeout: 5000 }).catch(() => {});
+        await passBox.press('Enter', { timeout: 5000 }).catch(() => {});
+        await page.waitForTimeout(4000);
+        continue;
+      }
+
+      // Màn hình nhập mã
+      if (await codeBox.isVisible().catch(() => false)) {
+        // Có mật khẩu → thử chuyển sang đăng nhập bằng mật khẩu trước.
+        if (password && !passTyped && !switchTried) {
+          switchTried = true;
+          const other = page.getByRole('button', { name: /Thử cách khác|Try another way/i }).first();
+          if (await other.isVisible().catch(() => false)) {
+            await other.click({ timeout: 5000 }).catch(() => {});
+            await page.waitForTimeout(2000);
+            const opt = page.getByText(/mật khẩu|password/i).first();
+            if (await opt.isVisible().catch(() => false)) {
+              log('Chọn đăng nhập bằng mật khẩu');
+              await opt.click({ timeout: 5000 }).catch(() => {});
+              await page.getByRole('button', { name: /^(Tiếp tục|Tiếp|Continue|Next)$/i }).first().click({ timeout: 5000 }).catch(() => {});
+              await page.waitForTimeout(3000);
+              continue;
+            }
+            log('Tài khoản này không có lựa chọn mật khẩu, dùng mã OTP');
+            await page.getByRole('button', { name: /^(Tiếp tục|Continue)$/i }).first().click({ timeout: 5000 }).catch(() => {});
+            await page.waitForTimeout(3000);
+            continue;
+          }
+        }
+        if (!otpPage) {
+          log('Muse cần mã OTP nhưng không có link lấy mã — nhập mã trong cửa sổ');
+          await page.waitForTimeout(3000);
+          continue;
+        }
+        log('Chờ mã OTP mới…');
+        let got = null;
+        for (let i = 0; i < 30 && !got && !closed(); i++) {
+          const r = await readOtp(otpPage, otpUrl).catch(() => ({}));
+          if (r.code && r.stamp !== lastStamp && !usedCodes.has(r.code)) got = r;
+          else await page.waitForTimeout(4000);
+        }
+        if (!got) throw new Error('Chờ 2 phút không thấy mã OTP mới trên link lấy mã');
+        lastStamp = got.stamp;
+        usedCodes.add(got.code);
+        await page.bringToFront();
+        log('Nhập mã OTP');
+        // Muse thường tự gửi ngay khi đủ 6 số → trang chuyển đi, nút "Tiếp" biến mất. Mọi thao tác sau đó đều chờ ngắn và bỏ qua nếu không còn.
+        await codeBox.fill(got.code, { timeout: 5000 }).catch(() => {});
+        await page.waitForTimeout(1500);
+        if (await codeBox.isVisible().catch(() => false)) {
+          const remember = page.getByRole('checkbox').first();
+          if (await remember.isVisible().catch(() => false)) await remember.check({ timeout: 3000 }).catch(() => {});
+          const next = page.getByRole('button', { name: /^(Tiếp|Tiếp tục|Continue|Next)$/i }).first();
+          if (await next.isVisible().catch(() => false)) await next.click({ timeout: 3000 }).catch(() => {});
+          else await codeBox.press('Enter', { timeout: 3000 }).catch(() => {});
+        }
+        await page.waitForTimeout(3000);
+        continue;
+      }
+      await page.waitForTimeout(1500);
+    }
+    throw new Error('Hết thời gian chờ đăng nhập (có thể Muse hỏi thêm bước khác — xem cửa sổ)');
+  } finally {
+    await b.close().catch(() => {});
+  }
+}
+
+// Một dòng danh sách: email | mật khẩu | link OTP (mật khẩu hoặc link OTP có thể bỏ trống/bỏ qua).
+function parseAccLine(line) {
+  const parts = line.split('|').map((x) => x.trim());
+  const email = parts.shift();
+  if (!email || !/^\S+@\S+\.\S+$/.test(email)) return null;
+  let password = '', otpUrl = '';
+  for (const x of parts) {
+    if (!x) continue;
+    if (/^https?:\/\//i.test(x)) otpUrl = x; else if (!password) password = x;
+  }
+  return { email, password, otpUrl };
+}
+
+// Gắn API vào server. deps: { getAccounts, saveAcc, busy, tick, dropSession, checkAccount }
+function install(app, deps) {
+  const { saveAcc, busy, tick, dropSession, checkAccount } = deps;
+  const A = deps.getAccounts;
+
+  // Thêm nhiều tài khoản một lượt. Body: { text, group }. Email đã có thì cập nhật mật khẩu/link.
+  app.post('/api/accounts/bulk', (req, res) => {
+    const { text = '', group = '' } = req.body || {};
+    const lines = String(text).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const bad = [], ids = [];
+    let added = 0, updated = 0;
+    for (const line of lines) {
+      const p = parseAccLine(line);
+      if (!p) { bad.push(line.slice(0, 60)); continue; }
+      const key = p.email.toLowerCase();
+      let acc = A().find((a) => (a.email || '').toLowerCase() === key) || A().find((a) => !a.email && (a.name || '').trim().toLowerCase() === key);
+      if (acc) {
+        acc.email = p.email;
+        if (p.password) acc.password = p.password;
+        if (p.otpUrl) acc.otpUrl = p.otpUrl;
+        if (group.trim()) acc.group = group.trim();
+        updated++;
+      } else {
+        acc = { id: crypto.randomUUID(), name: p.email, email: p.email, password: p.password, otpUrl: p.otpUrl, group: group.trim(), cookie: '', enabled: true, status: 'invalid', lastError: 'Chưa đăng nhập', done: 0 };
+        A().push(acc);
+        added++;
+      }
+      ids.push(acc.id);
+    }
+    saveAcc();
+    res.json({ added, updated, bad, ids });
+  });
+
+  // Đăng nhập hàng loạt: mỗi tài khoản một cửa sổ Chromium hiện lên, tool tự điền email/mật khẩu/mã OTP.
+  // Body: { ids? } — mặc định: mọi tài khoản có email mà chưa đăng nhập được (cookie lỗi / chưa đăng nhập).
+  const LOGIN_PARALLEL = 3;
+  const loginQueue = [];
+  let loginRunning = 0;
+  function pumpLogin() {
+    while (loginRunning < LOGIN_PARALLEL && loginQueue.length) {
+      const acc = loginQueue.shift();
+      if (!A().includes(acc)) continue;
+      loginRunning++;
+      busy.add(acc.id);
+      acc.status = 'login'; acc.lastError = null; acc.loginMsg = 'Đang mở trình duyệt…';
+      tick();
+      autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; } })
+        .then(async (cookie) => {
+          acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null;
+          await dropSession(acc);
+          return true;
+        })
+        .catch((e) => { acc.status = 'invalid'; acc.lastError = 'Đăng nhập lỗi: ' + e.message; return false; })
+        .then((ok) => {
+          acc.loginMsg = null;
+          busy.delete(acc.id);
+          loginRunning--;
+          saveAcc();
+          if (ok) checkAccount(acc); else tick();
+          pumpLogin();
+        });
+    }
+  }
+  app.post('/api/accounts/login-all', (req, res) => {
+    const { ids } = req.body || {};
+    const list = (ids && ids.length ? A().filter((a) => ids.includes(a.id)) : A().filter((a) => a.status === 'invalid'))
+      .filter((a) => a.email && (a.password || a.otpUrl) && !busy.has(a.id) && !loginQueue.includes(a));
+    if (!list.length) return res.status(400).json({ error: 'Không có tài khoản nào cần đăng nhập (cần email kèm mật khẩu hoặc link OTP)' });
+    list.forEach((a) => { a.status = 'login'; a.loginMsg = 'Đang chờ tới lượt…'; loginQueue.push(a); });
+    pumpLogin();
+    res.json({ count: list.length });
+  });
+}
+
+module.exports = { ENABLED, install, autoLogin, readOtp, parseAccLine, closePopups };

@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Nhận lại được video từ Muse: Muse vừa đổi giao diện, video chỉ tải khi rê chuột vào nên tool đứng chờ mãi; nay tool tự rê chuột vào để lấy video. Khi Muse mở hộp thoại che ô chat, tool tự bấm Esc để đóng rồi mới gửi prompt. Lưới video trở lại nhiều cột."
+  "changelog": "Đăng nhập hàng loạt: thêm nhiều tài khoản một lượt theo dòng \"email | mật khẩu | link OTP\", bấm Đăng nhập hàng loạt là tool mở trình duyệt, tự điền email, tự lấy mã OTP từ link (hoặc dùng mật khẩu), tự đóng popup, xác nhận đã đăng nhập rồi lưu cookie. Tối đa 3 cửa sổ cùng lúc."
 }

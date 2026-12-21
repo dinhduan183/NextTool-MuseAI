@@ -355,6 +355,8 @@
   <section class="page" id="page-accounts">
     <div class="page-h"><div><h1>Tài khoản</h1><p>Mỗi tài khoản là 1 cookie muse.ai. Các tài khoản chạy song song, mỗi tài khoản 1 video một lúc.</p></div>
       <div class="page-acts"><button id="checkAllBtn" onclick="checkAll()" title="Kiểm tra cookie và hạn mức của tất cả tài khoản">↻ Kiểm tra tất cả</button>
+      <button id="loginAllBtn" hidden onclick="loginAll()" title="Mở trình duyệt và tự đăng nhập các tài khoản chưa đăng nhập được (có email kèm mật khẩu hoặc link OTP)">🔑 Đăng nhập hàng loạt</button>
+      <button id="bulkBtn" hidden onclick="openBulk()">📋 Thêm nhiều tài khoản</button>
       <button class="primary" onclick="openAcc()">+ Thêm tài khoản</button></div></div>
     <div id="accs"></div>
   </section>
@@ -424,6 +426,20 @@
     <div class="foot"><button onclick="$('detailModal').classList.remove('on')">Đóng</button></div>
   </div>
 </div>
+<!-- Modal thêm nhiều tài khoản -->
+<div class="modal" id="bulkModal" onclick="if(event.target===this)this.classList.remove('on')">
+  <div class="card">
+    <h3>Thêm nhiều tài khoản</h3>
+    <div class="small mut">Mỗi dòng một tài khoản: <code>email | mật khẩu | link lấy OTP</code>. Không có mật khẩu thì bỏ trống, VD <code>email | | link</code> hoặc <code>email | link</code>. Email đã có trong tool thì chỉ cập nhật mật khẩu/link. Thông tin lưu trên máy này (thư mục <code>data/</code>).</div>
+    <div class="lbl" style="margin-top:14px">Danh sách</div>
+    <textarea id="bulkText" rows="8" placeholder="abc@mail.com | matkhau123 | https://…/read?email=…&key=…&#10;xyz@mail.com | https://…/read?email=…&key=…"></textarea>
+    <div class="lbl">Nhóm</div>
+    <input type="text" id="bulkGroup" list="accGroups" placeholder="Để trống nếu không xếp nhóm">
+    <div class="acc-err" id="bulkMsg"></div>
+    <div class="foot"><button onclick="$('bulkModal').classList.remove('on')">Huỷ</button><button onclick="saveBulk(false)">Chỉ thêm</button><button class="primary" onclick="saveBulk(true)">Thêm & đăng nhập</button></div>
+  </div>
+</div>
+
 <div class="modal" id="askModal">
   <div class="card" style="width:440px">
     <h3 id="askTitle"></h3>
@@ -468,11 +484,13 @@ function toast(msg, err) {
 
 // ---------- Tài khoản ----------
 const ST = {
-  ok: ['ok', 'Sẵn sàng'], busy: ['busy', 'Đang tạo video'], checking: ['checking', 'Đang kiểm tra'],
+  ok: ['ok', 'Sẵn sàng'], busy: ['busy', 'Đang tạo video'], checking: ['checking', 'Đang kiểm tra'], login: ['checking', 'Đang đăng nhập'],
   invalid: ['invalid', 'Cookie lỗi'], limit: ['limited', 'Bị giới hạn'], region: ['limited', 'Không hỗ trợ vùng'], exhausted: ['exhausted', 'Hết hạn mức'], new: ['new', 'Chưa kiểm tra'], off: ['off', 'Đã tắt'],
 };
 function accState(a) {
   if (a.status === 'checking') return ST.checking;
+  if (a.status === 'login') return ST.login;
+  if (a.status === 'invalid' && a.lastError === 'Chưa đăng nhập') return ['new', 'Chưa đăng nhập'];
   if (a.running) return ST.busy;
   if (a.block) return ST[a.block.reason] || ST.limit;
   if (!a.enabled) return ST.off;
@@ -509,6 +527,7 @@ function toggleFold(g) {
 }
 function renderAccs() {
   const el = $('accs');
+  $('loginAllBtn').hidden = $('bulkBtn').hidden = !state.autoLogin; // tắt khi autologin.js vắng mặt hoặc ENABLED = false
   if (!state.accounts.length) {
     el.innerHTML = `<div class="empty-acc">Chưa có tài khoản nào.<br>Bấm <b>+ Thêm</b> để dán cookie muse.ai.</div>`;
     return;
@@ -546,6 +565,7 @@ function accCard(a, n) {
     } else if (a.status !== 'checking') {
       usage = `<div class="small mut" style="margin-top:6px">Chưa có thông tin hạn mức — bấm “Kiểm tra”.</div>`;
     }
+    if (a.status === 'login') usage = `<div class="small mut" style="margin-top:6px">⏳ ${esc(a.loginMsg || 'Đang đăng nhập…')}</div>`;
     const err = a.block ? blockMsg(a) : a.lastError && (a.status === 'invalid' || a.status === 'exhausted' || !u) ? `<div class="acc-err">⚠ ${esc(a.lastError)}</div>` : '';
     return `<div class="acc ${a.enabled ? '' : 'off'}">
       <div class="acc-top"><span class="acc-no">${n}</span><span class="acc-name" title="${esc(a.name)}">${esc(a.name)}</span><span class="pill ${cls}">${label}</span></div>
@@ -555,11 +575,34 @@ function accCard(a, n) {
         <span class="sp"></span>
         <button class="sm ghost" ${a.busy ? 'disabled' : ''} onclick="post('/api/accounts/${a.id}/check').then(refresh)">↻ Kiểm tra</button>
         ${a.block ? `<button class="sm" onclick="post('/api/accounts/${a.id}/unblock').then(refresh)" title="Cho tài khoản này nhận mục mới trở lại">🔓 Mở khoá</button>` : ''}
-        ${a.status === 'invalid' ? `<button class="sm" ${a.busy ? 'disabled' : ''} onclick="loginAcc('${a.id}')">🔑 Đăng nhập lại</button>` : ''}
+        ${a.status === 'invalid' ? `<button class="sm" ${a.busy ? 'disabled' : ''} onclick="${state.autoLogin && a.email && (a.hasPass || a.hasOtp) ? `loginAll(['${a.id}'])` : `loginAcc('${a.id}')`}" title="${state.autoLogin && a.email && (a.hasPass || a.hasOtp) ? 'Tự đăng nhập bằng email/mật khẩu/link OTP đã lưu' : 'Mở cửa sổ muse.ai để bạn đăng nhập'}">🔑 Đăng nhập${a.lastError === 'Chưa đăng nhập' ? '' : ' lại'}</button>` : ''}
         <button class="sm ghost" onclick="post('/api/accounts/${a.id}/browser').then((r) => r && toast('Đã mở trình duyệt muse.ai của tài khoản'))" title="Mở cửa sổ muse.ai đã đăng nhập sẵn. Đóng cửa sổ thì tool lưu lại cookie mới.">🌐 Mở</button>
         <button class="sm ghost" onclick="openAcc('${a.id}')">Sửa</button>
         <button class="sm ghost" ${a.busy ? 'disabled' : ''} onclick="delAcc('${a.id}')">Xoá</button>
       </div></div>`;
+}
+function openBulk() {
+  $('bulkText').value = ''; $('bulkGroup').value = ''; $('bulkMsg').textContent = '';
+  $('accGroups').innerHTML = [...new Set(state.accounts.map((x) => x.group).filter(Boolean))].map((g) => `<option value="${esc(g)}">`).join('');
+  $('bulkModal').classList.add('on');
+  setTimeout(() => $('bulkText').focus(), 50);
+}
+async function saveBulk(login) {
+  try {
+    const r = await api('/api/accounts/bulk', { json: { text: $('bulkText').value, group: $('bulkGroup').value.trim() } });
+    if (!r.ids.length) throw new Error('Không đọc được dòng nào' + (r.bad.length ? ': ' + r.bad.join(' · ') : ''));
+    $('bulkModal').classList.remove('on');
+    toast(`Đã thêm ${r.added}, cập nhật ${r.updated} tài khoản` + (r.bad.length ? ` · bỏ qua ${r.bad.length} dòng sai` : ''), !!r.bad.length);
+    if (login) await loginAll(r.ids);
+    refresh();
+  } catch (e) { $('bulkMsg').textContent = e.message; }
+}
+async function loginAll(ids) {
+  try {
+    const r = await api('/api/accounts/login-all', { json: { ids } });
+    toast(`Đang đăng nhập ${r.count} tài khoản — mỗi tài khoản một cửa sổ, tối đa 3 cửa sổ cùng lúc`);
+    refresh();
+  } catch (e) { toast(e.message, true); }
 }
 function checkAll() { post('/api/accounts/check-all').then(() => { toast('Đang kiểm tra tất cả tài khoản…'); refresh(); }); }
 async function delAcc(id) {
