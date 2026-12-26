@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Đăng nhập hàng loạt: các cửa sổ đăng nhập (tối đa 3 cùng lúc) tự xếp cạnh nhau, không đè lên nhau. Tài khoản bị Meta bắt xác minh (checkpoint \"Confirm you're human\") thì tự đóng trình duyệt và báo lỗi."
+  "changelog": "Đăng nhập bằng mật khẩu: khi Muse hiện màn hình nhập mã, tool tự bấm \"Dùng mật khẩu\" rồi điền mật khẩu. Bỏ qua link tempmail.plus, chỉ đăng nhập bằng mật khẩu."
 }

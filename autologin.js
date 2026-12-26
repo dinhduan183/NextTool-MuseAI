@@ -66,7 +66,11 @@ async function isCheckpoint(page) {
   return page.getByText(CHECKPOINT_TEXT).first().isVisible().catch(() => false);
 }
 
+// Trang hộp thư tạm tool không đọc mã được → bỏ qua link, chỉ đăng nhập bằng mật khẩu.
+const UNREADABLE_OTP = /^https?:\/\/([^/]+\.)?tempmail\.plus(\/|$)/i;
+
 async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 5 * 60000, slot = 0, slots = 1 }) {
+  if (UNREADABLE_OTP.test(otpUrl || '')) otpUrl = '';
   const b = await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] });
   try {
     const ctx = await b.newContext({ viewport: null, locale: 'vi-VN', userAgent: USER_AGENT });
@@ -139,6 +143,16 @@ async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 
         // Có mật khẩu → thử chuyển sang đăng nhập bằng mật khẩu trước.
         if (password && !passTyped && !switchTried) {
           switchTried = true;
+          // Kiểu mới: nút "Dùng mật khẩu" nằm ngay dưới ô nhập mã, bấm là ra ô mật khẩu.
+          const usePass = page.getByRole('button', { name: /^(Dùng mật khẩu|Use( your)? password)$/i }).first();
+          if (await usePass.waitFor({ state: 'visible', timeout: 3000 }).then(() => true, () => false)) {
+            log('Chọn đăng nhập bằng mật khẩu');
+            for (let i = 0; i < 3 && !(await passBox.isVisible().catch(() => false)); i++) {
+              await usePass.click({ timeout: 5000 }).catch(() => {});
+              await passBox.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+            }
+            continue;
+          }
           const other = page.getByRole('button', { name: /Thử cách khác|Try another way/i }).first();
           if (await other.isVisible().catch(() => false)) {
             await other.click({ timeout: 5000 }).catch(() => {});
