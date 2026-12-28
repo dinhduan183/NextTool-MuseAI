@@ -223,9 +223,9 @@ function parseAccLine(line) {
   return { email, password, otpUrl };
 }
 
-// Gắn API vào server. deps: { getAccounts, saveAcc, busy, tick, dropSession, checkAccount }
+// Gắn API vào server. deps: { getAccounts, saveAcc, busy, tick, dropSession, checkAccount, clearStrikes }
 function install(app, deps) {
-  const { saveAcc, busy, tick, dropSession, checkAccount } = deps;
+  const { saveAcc, busy, tick, dropSession, checkAccount, clearStrikes } = deps;
   const A = deps.getAccounts;
 
   // Thêm nhiều tài khoản một lượt. Body: { text, group }. Email đã có thì cập nhật mật khẩu/link.
@@ -274,7 +274,7 @@ function install(app, deps) {
       tick();
       autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; }, slot, slots: LOGIN_PARALLEL })
         .then(async (cookie) => {
-          acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null;
+          acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null; clearStrikes(acc);
           await dropSession(acc);
           return true;
         })

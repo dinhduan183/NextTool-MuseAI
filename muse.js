@@ -118,10 +118,10 @@ class MuseSession {
     this.page = await this.context.newPage();
     await this.page.goto(MUSE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
     try {
-      await this.page.waitForSelector(INPUT_SEL, { state: 'visible', timeout: 45000 });
+      await this.page.waitForSelector(INPUT_SEL, { state: 'visible', timeout: 30000 });
     } catch {
       await this.close();
-      throw new Error('Không vào được ô chat — cookie hết hạn hoặc không hợp lệ');
+      throw new Error('Không thấy ô chat sau 30 giây — có thể cookie hết hạn hoặc mạng chậm');
     }
     // Ô chat hiện trước khi Muse kết nối xong; gửi sớm sẽ bị nuốt mất.
     await this.page

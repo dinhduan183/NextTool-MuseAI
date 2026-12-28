@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "1.5.3",
+  "version": "1.6.0",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Đăng nhập bằng mật khẩu: khi Muse hiện màn hình nhập mã, tool tự bấm \"Dùng mật khẩu\" rồi điền mật khẩu. Bỏ qua link tempmail.plus, chỉ đăng nhập bằng mật khẩu."
+  "changelog": "Tài khoản lỗi không rõ nguyên nhân (cookie, lỗi trang, hết giờ chờ) được thử tiếp prompt khác, lỗi 3 prompt liên tiếp mới khoá 24 tiếng và cảnh báo. Prompt lỗi xuống cuối hàng chờ và chuyển tài khoản khác; lỗi ở 3 tài khoản đang chạy tốt thì báo lỗi do prompt. Chờ ô chat giảm còn 30 giây."
 }

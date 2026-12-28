@@ -386,7 +386,7 @@
         <label class="switch"><input type="checkbox" id="showBrowser"><span></span></label></div>
       <div class="setrow"><div><div class="st-t">Số luồng tối đa</div><div class="small mut">Số tài khoản chạy cùng lúc. VD có 10 tài khoản, để 5 thì chỉ 5 tài khoản chạy; tài khoản nào bị khoá/hết hạn mức thì lấy tài khoản khác vào. Để 0 là dùng tất cả.</div></div>
         <div class="num-unit"><input type="number" id="maxThreads" min="0" max="100"><span class="small mut">luồng</span></div></div>
-      <div class="setrow"><div><div class="st-t">Thời gian chờ tối đa mỗi lượt tạo</div><div class="small mut">Quá thời gian này mà Muse chưa trả video/ảnh thì báo lỗi (hoặc chuyển tài khoản nếu hết hạn mức).</div></div>
+      <div class="setrow"><div><div class="st-t">Thời gian chờ tối đa mỗi lượt tạo</div><div class="small mut">Quá thời gian này mà Muse chưa trả video/ảnh thì prompt xuống cuối hàng chờ và chuyển sang tài khoản khác. Tài khoản lỗi 3 prompt liên tiếp thì bị khoá 24 tiếng.</div></div>
         <div class="num-unit"><input type="number" id="timeoutMin" min="1" max="60"><span class="small mut">phút</span></div></div>
       <div class="setrow"><div><div class="st-t">Thư mục lưu video và ảnh</div><div class="small mut">Mỗi dự án một thư mục con trong <code>output/</code>.</div><div class="small mut" id="diskInfo">…</div></div>
         <div style="display:flex;gap:8px;flex:none"><button id="diskBtn" onclick="measureDisk()">↻ Đo lại</button><button onclick="openFolder()">📁 Mở thư mục</button></div></div>
@@ -495,7 +495,7 @@ function toast(msg, err) {
 // ---------- Tài khoản ----------
 const ST = {
   ok: ['ok', 'Sẵn sàng'], busy: ['busy', 'Đang tạo video'], checking: ['checking', 'Đang kiểm tra'], login: ['checking', 'Đang đăng nhập'],
-  invalid: ['invalid', 'Cookie lỗi'], limit: ['limited', 'Bị giới hạn'], region: ['limited', 'Không hỗ trợ vùng'], exhausted: ['exhausted', 'Hết hạn mức'], new: ['new', 'Chưa kiểm tra'], off: ['off', 'Đã tắt'],
+  invalid: ['invalid', 'Cookie lỗi'], limit: ['limited', 'Bị giới hạn'], region: ['limited', 'Không hỗ trợ vùng'], error: ['limited', 'Bị khoá do lỗi'], exhausted: ['exhausted', 'Hết hạn mức'], new: ['new', 'Chưa kiểm tra'], off: ['off', 'Đã tắt'],
 };
 function accState(a) {
   if (a.status === 'checking') return ST.checking;
@@ -516,6 +516,7 @@ function blockMsg(a) {
   const last = a.lastOkAt ? `lần tạo thành công cuối lúc ${fmtFull(a.lastOkAt)}` : 'chưa tạo thành công lần nào';
   const head = b.reason === 'region'
     ? `Lỗi không hỗ trợ vùng/quốc gia, ${last}`
+    : b.reason === 'error' ? `Lỗi 3 prompt liên tiếp, cần kiểm tra tài khoản. Lỗi cuối: ${esc(String(b.msg || '').split('\n')[0].slice(0, 160))}, ${last}. Tự mở lại lúc ${fmtFull(b.until)}`
     : `Lỗi giới hạn 24h, ${last}. Tự mở lại lúc ${fmtFull(b.until)}`;
   return `<div class="acc-err" title="${esc(b.msg || '')}">⚠ ${head}.</div>`;
 }
@@ -601,7 +602,7 @@ function accCard(a, n) {
       usage = `<div class="small mut" style="margin-top:6px">Chưa có thông tin hạn mức — bấm “Kiểm tra”.</div>`;
     }
     if (a.status === 'login') usage = `<div class="small mut" style="margin-top:6px">⏳ ${esc(a.loginMsg || 'Đang đăng nhập…')}</div>`;
-    const err = a.block ? blockMsg(a) : a.lastError && (a.status === 'invalid' || a.status === 'exhausted' || !u) ? `<div class="acc-err">⚠ ${esc(a.lastError)}</div>` : '';
+    const err = a.block ? blockMsg(a) : a.lastError && (a.status === 'invalid' || a.status === 'exhausted' || a.strikes || !u) ? `<div class="acc-err">⚠ ${a.strikes ? `Lỗi ${a.strikes}/3 prompt liên tiếp: ` : ''}${esc(a.lastError)}</div>` : '';
     return `<div class="acc ${a.enabled ? '' : 'off'} ${accSelMode && accSel.has(a.id) ? 'picked' : ''}">
       <div class="acc-top">${accSelMode ? `<input type="checkbox" class="acc-sel" ${accSel.has(a.id) ? 'checked' : ''} onchange="pickAcc('${a.id}',this.checked)">` : ''}<span class="acc-no">${n}</span><span class="acc-name" title="${esc(a.name)}">${esc(a.name)}</span><span class="pill ${cls}">${label}</span></div>
       ${usage}${err}
@@ -610,7 +611,7 @@ function accCard(a, n) {
         <span class="sp"></span>
         <button class="sm ghost" ${a.busy ? 'disabled' : ''} onclick="post('/api/accounts/${a.id}/check').then(refresh)">↻ Kiểm tra</button>
         ${a.block ? `<button class="sm" onclick="post('/api/accounts/${a.id}/unblock').then(refresh)" title="Cho tài khoản này nhận mục mới trở lại">🔓 Mở khoá</button>` : ''}
-        ${a.status === 'invalid' ? `<button class="sm" ${a.busy ? 'disabled' : ''} onclick="${state.autoLogin && a.email && (a.hasPass || a.hasOtp) ? `loginAll(['${a.id}'])` : `loginAcc('${a.id}')`}" title="${state.autoLogin && a.email && (a.hasPass || a.hasOtp) ? 'Tự đăng nhập bằng email/mật khẩu/link OTP đã lưu' : 'Mở cửa sổ muse.ai để bạn đăng nhập'}">🔑 Đăng nhập${a.lastError === 'Chưa đăng nhập' ? '' : ' lại'}</button>` : ''}
+        ${a.status === 'invalid' || (a.block && a.block.cookie) ? `<button class="sm" ${a.busy ? 'disabled' : ''} onclick="${state.autoLogin && a.email && (a.hasPass || a.hasOtp) ? `loginAll(['${a.id}'])` : `loginAcc('${a.id}')`}" title="${state.autoLogin && a.email && (a.hasPass || a.hasOtp) ? 'Tự đăng nhập bằng email/mật khẩu/link OTP đã lưu' : 'Mở cửa sổ muse.ai để bạn đăng nhập'}">🔑 Đăng nhập${a.lastError === 'Chưa đăng nhập' ? '' : ' lại'}</button>` : ''}
         <button class="sm ghost" onclick="post('/api/accounts/${a.id}/browser').then((r) => r && toast('Đã mở trình duyệt muse.ai của tài khoản'))" title="Mở cửa sổ muse.ai đã đăng nhập sẵn. Đóng cửa sổ thì tool lưu lại cookie mới.">🌐 Mở</button>
         <button class="sm ghost" onclick="openAcc('${a.id}')">Sửa</button>
         <button class="sm ghost" ${a.busy ? 'disabled' : ''} onclick="delAcc('${a.id}')">Xoá</button>
