@@ -24,7 +24,7 @@
   button.ghost { border-color:transparent; background:transparent; color:var(--mut); }
   button.ghost:hover { background:var(--gray-soft); color:var(--text); }
   button.sm { padding:3px 9px; font-size:12px; border-radius:7px; }
-  textarea, input[type=text], input[type=number] { width:100%; border:1px solid var(--line2); border-radius:9px; padding:9px 11px; background:#fff; outline:none; }
+  textarea, input[type=text], input[type=number], input[type=search] { width:100%; border:1px solid var(--line2); border-radius:9px; padding:9px 11px; background:#fff; outline:none; }
   textarea:focus, input:focus { border-color:var(--acc); box-shadow:0 0 0 3px var(--acc-soft); }
   textarea { resize:vertical; }
   .mut { color:var(--mut); }
@@ -82,7 +82,7 @@
   .page-h { display:flex; align-items:flex-end; gap:16px; margin-bottom:18px; }
   .page-h h1 { margin:0; font-size:24px; letter-spacing:-.01em; }
   .page-h p { margin:3px 0 0; color:var(--mut); font-size:13px; }
-  .page-acts { margin-left:auto; display:flex; gap:8px; }
+  .page-acts { margin-left:auto; display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
   #accs { display:grid; grid-template-columns:repeat(auto-fill,minmax(310px,1fr)); gap:14px; }
   #accs .acc { margin:0; padding:14px 16px; }
   .grp-box { grid-column:1/-1; padding:12px; border-radius:14px; background:var(--gb); border:1px solid var(--gc); border-left:5px solid var(--gc); }
@@ -117,7 +117,19 @@
   .acc-top { display:flex; align-items:center; gap:8px; }
   .acc-sel { width:16px; height:16px; margin:0; flex:none; cursor:pointer; accent-color:var(--acc); }
   .acc.picked { outline:2px solid var(--acc); outline-offset:-1px; }
-  .sel-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 12px; margin-bottom:12px; border:1px solid var(--line); border-radius:10px; background:#f7f9ff; position:sticky; top:0; z-index:5; }
+  .sel-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 14px; margin-top:16px; border:1px solid var(--acc); border-radius:12px; background:#fff; box-shadow:0 6px 24px rgba(0,0,0,.14); position:sticky; bottom:14px; z-index:5; }
+  .sel-bar[hidden], .login-bar[hidden], .acc-tools[hidden] { display:none; }
+  .sel-bar .sp, .login-bar .sp { flex:1; }
+  .acc { cursor:pointer; }
+  .acc.picked { background:var(--acc-soft); opacity:1; }
+  .acc-tools { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:14px; }
+  .acc-tools .tabs { flex-wrap:wrap; }
+  .acc-tools input[type=search] { width:220px; margin-left:auto; padding:7px 11px; }
+  .login-bar { margin-bottom:14px; padding:12px 14px; border:1px solid var(--line); border-radius:12px; background:#fff; }
+  .login-row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .login-bar .bar { margin-top:9px; }
+  .login-fails { margin:9px 0 0; padding:0; list-style:none; font-size:12px; color:var(--err); max-height:130px; overflow:auto; }
+  .step { display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--mut); }
   .acc-name { font-weight:600; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .pill { font-size:11px; font-weight:600; padding:2px 8px; border-radius:20px; white-space:nowrap; display:inline-flex; align-items:center; gap:5px; }
   .pill::before { content:''; width:6px; height:6px; border-radius:50%; background:currentColor; }
@@ -134,7 +146,10 @@
   .bar i { display:block; height:100%; border-radius:6px; background:var(--ok); }
   .bar i.mid { background:var(--warn); } .bar i.high { background:var(--err); }
   .acc-err { font-size:12px; color:var(--err); margin-top:6px; }
-  .acc-acts { display:flex; gap:4px; margin-top:8px; align-items:center; }
+  .acc-acts { display:flex; gap:4px; margin-top:8px; align-items:center; flex-wrap:wrap; }
+  .acc-acts button, .page-acts button, .sel-bar button, .login-bar button { white-space:nowrap; }
+  .acc-acts button.sm { padding-left:7px; padding-right:7px; }
+  body:has(#page-accounts.on #selBar:not([hidden])) #toasts { bottom:84px; }
   .switch { position:relative; width:30px; height:18px; flex:none; }
   .switch input { opacity:0; width:0; height:0; }
   .switch span { position:absolute; inset:0; background:#cfcfca; border-radius:20px; transition:.15s; cursor:pointer; }
@@ -360,13 +375,23 @@
     <div class="page-h"><div><h1>Tài khoản</h1><p>Mỗi tài khoản là 1 cookie muse.ai. Các tài khoản chạy song song, mỗi tài khoản 1 video một lúc.</p></div>
       <div class="page-acts"><button id="checkAllBtn" onclick="checkAll()" title="Kiểm tra cookie và hạn mức của tất cả tài khoản">↻ Kiểm tra tất cả</button>
       <button id="loginAllBtn" hidden onclick="loginAll()" title="Mở trình duyệt và tự đăng nhập các tài khoản chưa đăng nhập được (có email kèm mật khẩu hoặc link OTP)">🔑 Đăng nhập hàng loạt</button>
-      <button id="selModeBtn" onclick="toggleSelMode()" title="Chọn nhiều tài khoản để xoá một lần">☑ Chọn nhiều</button>
       <button id="bulkBtn" hidden onclick="openBulk()">📋 Thêm nhiều tài khoản</button>
       <button class="primary" onclick="openAcc()">+ Thêm tài khoản</button></div></div>
-    <div class="sel-bar" id="selBar" hidden><b id="selCount">Đã chọn 0</b><span class="sp" style="flex:1"></span>
-      <button class="sm" onclick="accSelAll(true)">Chọn tất cả</button><button class="sm" onclick="accSelAll(false)">Bỏ chọn</button>
-      <button class="sm danger" id="selDelBtn" onclick="delSelected()">🗑 Xoá đã chọn</button><button class="sm ghost" onclick="toggleSelMode()">Xong</button></div>
+    <div class="login-bar" id="loginBar" hidden></div>
+    <div class="acc-tools" id="accTools" hidden>
+      <div class="tabs" id="accTabs"></div>
+      <input type="search" id="accFind" placeholder="Tìm tên, email, nhóm…" aria-label="Tìm tài khoản" oninput="renderAccs()">
+      <button class="sm" id="accAllBtn" onclick="toggleVisible()">Chọn tất cả</button>
+    </div>
     <div id="accs"></div>
+    <div class="sel-bar" id="selBar" hidden><b id="selCount"></b><button class="sm ghost" onclick="clearSel()" title="Phím tắt: Esc">Bỏ chọn</button><span class="sp"></span>
+      <button class="sm" id="selLoginBtn" onclick="loginAll([...accSel])" title="Tự đăng nhập các tài khoản đã chọn (cần email kèm mật khẩu hoặc link OTP)">🔑 Đăng nhập</button>
+      <button class="sm" onclick="bulkAct('check')">↻ Kiểm tra</button>
+      <button class="sm" onclick="bulkAct('unblock')">🔓 Mở khoá</button>
+      <button class="sm" onclick="resetAcc([...accSel])" title="Xoá vĩnh viễn lịch sử chat, file, nhiệm vụ trên Muse của các tài khoản đã chọn">♻ Đặt lại Muse</button>
+      <button class="sm" onclick="bulkAct('enable')">Bật</button><button class="sm" onclick="bulkAct('disable')">Tắt</button>
+      <button class="sm" onclick="bulkGroup()">Chuyển nhóm</button>
+      <button class="sm danger" onclick="delSelected()">🗑 Xoá</button></div>
   </section>
 
   <!-- ===== Tạo ảnh ===== -->
@@ -455,6 +480,7 @@
     <h3 id="askTitle"></h3>
     <div class="small mut" id="askMsg" style="white-space:pre-wrap;margin-top:6px"></div>
     <input type="text" id="askInput" style="margin-top:12px">
+    <textarea id="askArea" rows="8" style="margin-top:12px" hidden></textarea>
     <div class="foot"><button id="askNo">Huỷ</button><button class="primary" id="askYes">OK</button></div>
   </div>
 </div>
@@ -499,7 +525,8 @@ const ST = {
 };
 function accState(a) {
   if (a.status === 'checking') return ST.checking;
-  if (a.status === 'login') return ST.login;
+  if (a.resetting) return a.resetting === 'run' ? ['checking', 'Đang đặt lại'] : ['new', 'Chờ đặt lại'];
+  if (a.status === 'login') return a.busy ? ST.login : ['new', 'Chờ đăng nhập'];
   if (a.status === 'invalid' && a.lastError === 'Chưa đăng nhập') return ['new', 'Chưa đăng nhập'];
   if (a.running) return ST.busy;
   if (a.block) return ST[a.block.reason] || ST.limit;
@@ -517,6 +544,7 @@ function blockMsg(a) {
   const head = b.reason === 'region'
     ? `Lỗi không hỗ trợ vùng/quốc gia, ${last}`
     : b.reason === 'error' ? `Lỗi 3 prompt liên tiếp, cần kiểm tra tài khoản. Lỗi cuối: ${esc(String(b.msg || '').split('\n')[0].slice(0, 160))}, ${last}. Tự mở lại lúc ${fmtFull(b.until)}`
+    : b.week ? `Đã hết giới hạn tạo video hàng tuần của Muse, ${last}. Khoá 7 ngày, tự mở lại lúc ${fmtFull(b.until)}`
     : `Lỗi giới hạn 24h, ${last}. Tự mở lại lúc ${fmtFull(b.until)}`;
   return `<div class="acc-err" title="${esc(b.msg || '')}">⚠ ${head}.</div>`;
 }
@@ -536,15 +564,85 @@ function toggleFold(g) {
   localStorage.setItem('tm_folded', JSON.stringify([...folded]));
   renderAccs();
 }
-let accSelMode = false;
 const accSel = new Set();
-function toggleSelMode() {
-  accSelMode = !accSelMode; accSel.clear();
-  $('selModeBtn').classList.toggle('primary', accSelMode);
+let accFilter = 'all', accVisible = [], lastPick = null; // accVisible: id các thẻ đang hiện, đúng thứ tự trên màn hình
+const needLogin = (a) => a.status === 'invalid' || a.status === 'login' || !!(a.block && a.block.cookie);
+const ACC_FILTERS = {
+  all: ['Tất cả', () => true],
+  ready: ['Sẵn sàng', (a) => a.enabled && !a.block && ['ok', 'new', 'checking'].includes(a.status)],
+  login: ['Cần đăng nhập', needLogin],
+  block: ['Bị khoá', (a) => !!a.block && !needLogin(a)],
+  exhausted: ['Hết hạn mức', (a) => a.status === 'exhausted'],
+  off: ['Đang tắt', (a) => !a.enabled],
+};
+function setAccFilter(f) { accFilter = f; renderAccs(); }
+// Bấm vào thẻ để chọn; giữ Shift để chọn cả đoạn từ thẻ bấm trước đó.
+function cardClick(e, id) {
+  if (e.target.closest('button, a, .switch') || String(getSelection())) return;
+  pickAcc(id, !accSel.has(id), e.shiftKey);
+}
+function pickAcc(id, on, range) {
+  const from = accVisible.indexOf(lastPick), to = accVisible.indexOf(id);
+  const ids = range && from >= 0 && to >= 0 ? accVisible.slice(Math.min(from, to), Math.max(from, to) + 1) : [id];
+  if (range && ids.length > 1) on = true;
+  ids.forEach((x) => (on ? accSel.add(x) : accSel.delete(x)));
+  lastPick = id;
   renderAccs();
 }
-function pickAcc(id, on) { on ? accSel.add(id) : accSel.delete(id); renderAccs(); }
-function accSelAll(on) { accSel.clear(); if (on) state.accounts.forEach((a) => accSel.add(a.id)); renderAccs(); }
+function clearSel() { accSel.clear(); lastPick = null; renderAccs(); }
+function toggleVisible() {
+  const all = accVisible.length && accVisible.every((id) => accSel.has(id));
+  accVisible.forEach((id) => (all ? accSel.delete(id) : accSel.add(id)));
+  renderAccs();
+}
+function pickGroup(g, on) {
+  state.accounts.filter((a) => (a.group || '') === g && accVisible.includes(a.id)).forEach((a) => (on ? accSel.add(a.id) : accSel.delete(a.id)));
+  renderAccs();
+}
+const ACT_TEXT = { check: 'Đang kiểm tra', unblock: 'Đã mở khoá', enable: 'Đã bật', disable: 'Đã tắt', group: 'Đã chuyển nhóm', reset: 'Đang đặt lại Muse của' };
+async function bulkAct(action, extra = {}) {
+  try {
+    const r = await api('/api/accounts/bulk-act', { json: { ids: [...accSel], action, ...extra } });
+    const why = action === 'unblock' ? 'không bị khoá hoặc đang bận' : action === 'reset' ? 'đang bận hoặc chưa đăng nhập' : 'đang bận';
+    toast(`${ACT_TEXT[action]} ${r.count} tài khoản` + (r.skipped ? ` · bỏ qua ${r.skipped} (${why})` : ''), !r.count);
+    refresh();
+  } catch (e) { toast(e.message, true); }
+}
+async function resetAcc(ids) {
+  const one = ids.length === 1 && state.accounts.find((a) => a.id === ids[0]);
+  if (!(await askConfirm(one ? `Đặt lại Muse của “${one.name}”?` : `Đặt lại Muse của ${ids.length} tài khoản?`, 'Muse sẽ xoá VĨNH VIỄN lịch sử chat, file, không gian và nhiệm vụ của ' + (one ? 'tài khoản này' : 'các tài khoản này') + ' trên muse.ai, không hoàn tác được.\nVideo đã tải về máy vẫn còn. Tài khoản đang bận hoặc chưa đăng nhập sẽ được bỏ qua.', 'Đặt lại'))) return;
+  bulkAct('reset', { ids });
+}
+async function bulkGroup() {
+  const names = [...new Set(state.accounts.map((a) => a.group).filter(Boolean))];
+  const g = await askText(`Chuyển ${accSel.size} tài khoản sang nhóm (để trống = bỏ khỏi nhóm)${names.length ? '. Nhóm đang có: ' + names.join(', ') : ''}`, names[0] || 'Nhóm 1');
+  if (g !== null) bulkAct('group', { group: g });
+}
+// ---- Thanh tiến trình đăng nhập ----
+const loginCtl = (action, id) => post('/api/accounts/login-ctl', { action, id }).then(refresh);
+async function stopLogin() {
+  const L = state.login;
+  if (L && (await askConfirm('Dừng đăng nhập?', `Đóng ${L.running} cửa sổ đang mở và bỏ ${L.waiting} tài khoản đang chờ. Tài khoản đã đăng nhập xong vẫn giữ nguyên.`, 'Dừng hẳn'))) loginCtl('stop');
+}
+const setParallel = (n) => post('/api/settings', { loginParallel: n }).then(refresh);
+function renderLogin() {
+  const L = state.login, el = $('loginBar');
+  el.hidden = !L;
+  if (!L) { el.innerHTML = ''; return; }
+  const end = L.done + L.failed.length + L.stopped, n = state.settings.loginParallel || 3;
+  const title = !L.active ? 'Đăng nhập xong' : L.paused ? (L.running ? `Sắp tạm dừng — chờ ${L.running} cửa sổ làm xong` : 'Đã tạm dừng đăng nhập') : 'Đang đăng nhập';
+  const names = new Map(state.accounts.map((a) => [a.id, a.name]));
+  const fails = L.failed.filter((f) => names.has(f.id));
+  el.innerHTML = `<div class="login-row"><b>🔑 ${title}</b><span class="chip">${end}/${L.total}</span><span class="chip ok">✓ ${L.done} xong</span>
+      ${L.failed.length ? `<span class="chip err">✗ ${L.failed.length} lỗi</span>` : ''}${L.stopped ? `<span class="chip">${L.stopped} đã dừng</span>` : ''}${L.active ? `<span class="chip run">${L.running} đang mở · ${L.waiting} chờ</span>` : ''}
+      <span class="sp"></span>
+      ${L.active ? `<span class="step" title="Số cửa sổ đăng nhập mở cùng lúc">Cửa sổ <button class="sm" aria-label="Giảm số cửa sổ" ${n <= 1 ? 'disabled' : ''} onclick="setParallel(${n - 1})">−</button><b>${n}</b><button class="sm" aria-label="Tăng số cửa sổ" ${n >= 5 ? 'disabled' : ''} onclick="setParallel(${n + 1})">+</button></span>
+      ${L.paused ? `<button class="sm primary" onclick="loginCtl('resume')">▶ Tiếp tục</button>` : `<button class="sm" onclick="loginCtl('pause')" title="Không mở thêm tài khoản mới; cửa sổ đang mở làm cho xong">⏸ Tạm dừng</button>`}
+      <button class="sm danger" onclick="stopLogin()">⏹ Dừng hẳn</button>`
+      : `${fails.length ? `<button class="sm primary" onclick="loginAll(state.login.failed.map((f) => f.id))">↻ Thử lại ${fails.length} tài khoản lỗi</button>` : ''}<button class="sm ghost" onclick="loginCtl('dismiss')">Đóng</button>`}</div>
+    <div class="bar"><i style="width:${Math.round((end / Math.max(1, L.total)) * 100)}%"></i></div>
+    ${fails.length ? `<ul class="login-fails">${fails.map((f) => `<li><b>${esc(names.get(f.id))}</b>: ${esc(f.error)}</li>`).join('')}</ul>` : ''}`;
+}
 async function delSelected() {
   const ids = [...accSel];
   if (!ids.length) return toast('Chưa chọn tài khoản nào', true);
@@ -559,30 +657,46 @@ async function delSelected() {
 }
 function renderAccs() {
   const el = $('accs');
-  for (const id of [...accSel]) if (!state.accounts.some((a) => a.id === id)) accSel.delete(id);
-  $('selBar').hidden = !accSelMode;
-  $('selCount').textContent = `Đã chọn ${accSel.size}/${state.accounts.length}`;
-  $('selDelBtn').disabled = !accSel.size;
+  renderLogin();
+  $('accTools').hidden = !state.accounts.length;
+  const find = $('accFind').value.trim().toLowerCase();
+  const seen = state.accounts.filter((a) => ACC_FILTERS[accFilter][1](a) && (!find || [a.name, a.email, a.group].some((x) => (x || '').toLowerCase().includes(find))));
+  $('accTabs').innerHTML = Object.entries(ACC_FILTERS).map(([k, [name, ok]]) => {
+    const n = state.accounts.filter(ok).length;
+    return n || k === 'all' || k === accFilter ? `<button class="${k === accFilter ? 'on' : ''}" onclick="setAccFilter('${k}')">${name}<span class="n">${n}</span></button>` : '';
+  }).join('');
   $('loginAllBtn').hidden = $('bulkBtn').hidden = !state.autoLogin; // tắt khi autologin.js vắng mặt hoặc ENABLED = false
   if (!state.accounts.length) {
     el.innerHTML = `<div class="empty-acc">Chưa có tài khoản nào.<br>Bấm <b>+ Thêm</b> để dán cookie muse.ai.</div>`;
     return;
   }
   const no = new Map(state.accounts.map((a, i) => [a.id, i + 1]));
-  const groups = [...new Set(state.accounts.map((a) => a.group || ''))]
+  const groups = [...new Set(seen.map((a) => a.group || ''))]
     .sort((x, y) => (x === '') - (y === '') || x.localeCompare(y, 'vi', { numeric: true }));
-  const showHead = groups.length > 1 || groups[0] !== '';
+  const showHead = groups.length > 1 || (groups.length && groups[0] !== '');
+  // Chỉ giữ chọn các thẻ đang hiện, để không thao tác nhầm vào tài khoản bị bộ lọc ẩn đi.
+  accVisible = groups.flatMap((g) => seen.filter((a) => (a.group || '') === g).map((a) => a.id));
+  for (const id of [...accSel]) if (!accVisible.includes(id)) accSel.delete(id);
+  $('selBar').hidden = !accSel.size;
+  $('selCount').textContent = `Đã chọn ${accSel.size}`;
+  $('selLoginBtn').hidden = !state.autoLogin;
+  $('accAllBtn').disabled = !accVisible.length;
+  $('accAllBtn').textContent = accVisible.length && accSel.size === accVisible.length ? 'Bỏ chọn tất cả' : `Chọn tất cả ${accVisible.length}`;
+  if (!seen.length) { el.innerHTML = '<div class="empty-acc">Không có tài khoản nào khớp bộ lọc.</div>'; return; }
   el.innerHTML = groups.map((g, gi) => {
-    const list = state.accounts.filter((a) => (a.group || '') === g);
+    const list = seen.filter((a) => (a.group || '') === g);
+    const picked = list.filter((a) => accSel.has(a.id)).length;
     const on = list.filter((a) => a.enabled).length;
     if (!showHead) return list.map((a) => accCard(a, no.get(a.id))).join('');
     const [gc, gb] = g ? GRP_COLORS[gi % GRP_COLORS.length] : ['#8a8f98', '#f4f5f7'];
     const head = `<div class="grp">
+      <input type="checkbox" class="acc-sel" aria-label="Chọn cả nhóm" title="Chọn cả nhóm" ${picked === list.length ? 'checked' : ''} ${picked && picked < list.length ? 'data-part' : ''} onchange="pickGroup(${esc(JSON.stringify(g))},this.checked)">
       <label class="switch" title="${on === list.length ? 'Cả nhóm đang bật — bấm để tắt cả nhóm' : 'Bấm để bật cả nhóm'}"><input type="checkbox" ${on === list.length ? 'checked' : ''} onchange="api('/api/accounts/group',{json:{group:${esc(JSON.stringify(g))},enabled:this.checked}}).then(refresh)"><span></span></label>
       <span class="grp-fold" title="Bấm để thu gọn / mở rộng" onclick="toggleFold(${esc(JSON.stringify(g))})"><span class="grp-name">${g ? esc(g) : 'Chưa xếp nhóm'}</span>
       <span class="grp-cnt">${on}/${list.length} tài khoản đang bật</span></span></div>`;
     return `<div class="grp-box ${on ? '' : 'off'} ${folded.has(g) ? 'fold' : ''}" style="--gc:${gc};--gb:${gb}">${head}<div class="grp-cards">${list.map((a) => accCard(a, no.get(a.id))).join('')}</div></div>`;
   }).join('');
+  el.querySelectorAll('[data-part]').forEach((x) => { x.indeterminate = true; });
 }
 function accCard(a, n) {
     const [cls, label] = accState(a);
@@ -601,10 +715,14 @@ function accCard(a, n) {
     } else if (a.status !== 'checking') {
       usage = `<div class="small mut" style="margin-top:6px">Chưa có thông tin hạn mức — bấm “Kiểm tra”.</div>`;
     }
-    if (a.status === 'login') usage = `<div class="small mut" style="margin-top:6px">⏳ ${esc(a.loginMsg || 'Đang đăng nhập…')}</div>`;
-    const err = a.block ? blockMsg(a) : a.lastError && (a.status === 'invalid' || a.status === 'exhausted' || a.strikes || !u) ? `<div class="acc-err">⚠ ${a.strikes ? `Lỗi ${a.strikes}/3 prompt liên tiếp: ` : ''}${esc(a.lastError)}</div>` : '';
-    return `<div class="acc ${a.enabled ? '' : 'off'} ${accSelMode && accSel.has(a.id) ? 'picked' : ''}">
-      <div class="acc-top">${accSelMode ? `<input type="checkbox" class="acc-sel" ${accSel.has(a.id) ? 'checked' : ''} onchange="pickAcc('${a.id}',this.checked)">` : ''}<span class="acc-no">${n}</span><span class="acc-name" title="${esc(a.name)}">${esc(a.name)}</span><span class="pill ${cls}">${label}</span></div>
+    if (a.status === 'login') usage = `<div class="small mut" style="margin-top:6px">⏳ ${esc(a.loginMsg || 'Đang đăng nhập…')} ${state.autoLogin ? `<button class="sm ghost" onclick="loginCtl('skip','${a.id}')" title="Đóng cửa sổ và bỏ qua tài khoản này">✕ Bỏ qua</button>` : ''}</div>`;
+    if (a.status !== 'login') usage += `<div class="small mut" style="margin-top:4px" title="Số video tool đã tạo bằng tài khoản này trong 7 ngày gần nhất, không tính video bạn tự tạo trên muse.ai. Muse có giới hạn tạo video hàng tuần riêng với hạn mức %.">7 ngày qua: <b>${a.weekVideos || 0}</b> video</div>`;
+    if (a.resetting) usage = `<div class="small mut" style="margin-top:6px">⏳ ${esc(a.resetMsg || 'Đang chờ tới lượt…')}</div>`;
+    else if (a.resetErr) usage += `<div class="acc-err">⚠ Đặt lại Muse lỗi: ${esc(a.resetErr)}</div>`;
+    else if (a.resetAt) usage += `<div class="small mut">Đặt lại Muse lần cuối: ${fmtFull(a.resetAt)}</div>`;
+    const err = a.resetting || a.status === 'login' ? '' : a.block ? blockMsg(a) : a.lastError && (a.status === 'invalid' || a.status === 'exhausted' || a.strikes || !u) ? `<div class="acc-err">⚠ ${a.strikes ? `Lỗi ${a.strikes}/3 prompt liên tiếp: ` : ''}${esc(a.lastError)}</div>` : '';
+    return `<div class="acc ${a.enabled ? '' : 'off'} ${accSel.has(a.id) ? 'picked' : ''}" onclick="cardClick(event,'${a.id}')" onmousedown="if(event.shiftKey)event.preventDefault()">
+      <div class="acc-top"><input type="checkbox" class="acc-sel" aria-label="Chọn ${esc(a.name)}" ${accSel.has(a.id) ? 'checked' : ''} onclick="event.stopPropagation();pickAcc('${a.id}',this.checked,event.shiftKey)"><span class="acc-no">${n}</span><span class="acc-name" title="${esc(a.name)}">${esc(a.name)}</span><span class="pill ${cls}">${label}</span></div>
       ${usage}${err}
       <div class="acc-acts">
         <label class="switch" title="${a.enabled ? 'Đang bật — bấm để tạm tắt' : 'Đang tắt — bấm để bật'}"><input type="checkbox" ${a.enabled ? 'checked' : ''} onchange="api('/api/accounts/${a.id}',{method:'PATCH',json:{enabled:this.checked}}).then(refresh)"><span></span></label>
@@ -613,6 +731,7 @@ function accCard(a, n) {
         ${a.block ? `<button class="sm" onclick="post('/api/accounts/${a.id}/unblock').then(refresh)" title="Cho tài khoản này nhận mục mới trở lại">🔓 Mở khoá</button>` : ''}
         ${a.status === 'invalid' || (a.block && a.block.cookie) ? `<button class="sm" ${a.busy ? 'disabled' : ''} onclick="${state.autoLogin && a.email && (a.hasPass || a.hasOtp) ? `loginAll(['${a.id}'])` : `loginAcc('${a.id}')`}" title="${state.autoLogin && a.email && (a.hasPass || a.hasOtp) ? 'Tự đăng nhập bằng email/mật khẩu/link OTP đã lưu' : 'Mở cửa sổ muse.ai để bạn đăng nhập'}">🔑 Đăng nhập${a.lastError === 'Chưa đăng nhập' ? '' : ' lại'}</button>` : ''}
         <button class="sm ghost" onclick="post('/api/accounts/${a.id}/browser').then((r) => r && toast('Đã mở trình duyệt muse.ai của tài khoản'))" title="Mở cửa sổ muse.ai đã đăng nhập sẵn. Đóng cửa sổ thì tool lưu lại cookie mới.">🌐 Mở</button>
+        <button class="sm ghost" ${a.busy || a.resetting || a.status === 'invalid' || a.status === 'login' ? 'disabled' : ''} onclick="resetAcc(['${a.id}'])" title="Xoá vĩnh viễn lịch sử chat, file, nhiệm vụ của tài khoản này trên Muse">♻ Đặt lại</button>
         <button class="sm ghost" onclick="openAcc('${a.id}')">Sửa</button>
         <button class="sm ghost" ${a.busy ? 'disabled' : ''} onclick="delAcc('${a.id}')">Xoá</button>
       </div></div>`;
@@ -636,7 +755,7 @@ async function saveBulk(login) {
 async function loginAll(ids) {
   try {
     const r = await api('/api/accounts/login-all', { json: { ids } });
-    toast(`Đang đăng nhập ${r.count} tài khoản — mỗi tài khoản một cửa sổ, tối đa 3 cửa sổ cùng lúc`);
+    toast(`Đang đăng nhập ${r.count} tài khoản` + (r.skipped ? ` · bỏ qua ${r.skipped} (thiếu email, mật khẩu / link OTP hoặc đang bận)` : ''));
     refresh();
   } catch (e) { toast(e.message, true); }
 }
@@ -698,12 +817,13 @@ async function saveAcc() {
 }
 
 // ---------- Hộp thoại (thay prompt/confirm của trình duyệt) ----------
-function dialog({ title, msg = '', input, ok = 'OK', danger }) {
+function dialog({ title, msg = '', input, area, ok = 'OK', danger }) {
   return new Promise((resolve) => {
-    const m = $('askModal'), inp = $('askInput'), yes = $('askYes'), no = $('askNo');
+    const m = $('askModal'), inp = $(area ? 'askArea' : 'askInput'), yes = $('askYes'), no = $('askNo');
     $('askTitle').textContent = title;
     $('askMsg').textContent = msg;
     $('askMsg').hidden = !msg;
+    $('askInput').hidden = $('askArea').hidden = true;
     inp.hidden = input === undefined;
     inp.value = input ?? '';
     yes.textContent = ok;
@@ -713,10 +833,10 @@ function dialog({ title, msg = '', input, ok = 'OK', danger }) {
     yes.onclick = () => done(input === undefined ? true : inp.value.trim());
     no.onclick = () => done(input === undefined ? false : null);
     m.onclick = (e) => { if (e.target === m) no.onclick(); };
-    inp.onkeydown = (e) => { if (e.key === 'Enter') yes.onclick(); if (e.key === 'Escape') no.onclick(); };
+    inp.onkeydown = (e) => { if (e.key === 'Enter' && (!area || e.metaKey || e.ctrlKey)) yes.onclick(); if (e.key === 'Escape') no.onclick(); };
     m.classList.add('on');
     setTimeout(() => (input === undefined ? yes : inp).focus(), 30);
-    if (input !== undefined) setTimeout(() => inp.select(), 40);
+    if (input !== undefined && !area) setTimeout(() => inp.select(), 40);
   });
 }
 const askText = (title, value) => dialog({ title, input: value, ok: 'Lưu' });
@@ -800,7 +920,8 @@ function workspaceHTML(k) {
       <div class="card-b" id="${k}-formBody">
         <div id="${k}-textMode">
           <div class="lbl" style="justify-content:space-between">
-            <span>Viết prompt <span class="mut" style="font-weight:400">— để 1 dòng trống giữa các prompt, mỗi prompt là 1 ${K.name}</span></span>
+            <span>Viết prompt <span class="mut" style="font-weight:400">— mỗi prompt là 1 ${K.name}, cách nhau bằng</span>
+              <span class="seg sm" id="${k}-splitSeg" style="margin-left:4px"><button data-v="blank">1 dòng trống</button><button data-v="line">xuống dòng</button></span></span>
             <span style="display:flex;gap:8px;align-items:center"><span class="pcount" id="${k}-pcount"></span>
               <button class="sm ghost" onclick="openHist('${k}', event)">🕘 Lịch sử prompt</button></span></div>
           <div class="pe-wrap">
@@ -836,7 +957,7 @@ function workspaceHTML(k) {
         <div class="tabs" id="${k}-tabs"></div>
         <span class="sp"></span>
         <button class="sm" id="${k}-selBtn" onclick="toggleSelect('${k}')">☑ Chọn nhiều</button>
-        <button class="sm" id="${k}-retryErrBtn" onclick="post('/api/jobs/retry-errors',{projectId:curProject}).then(refresh)">↻ Thử lại các mục lỗi</button>
+        <button class="sm" id="${k}-retryErrBtn" onclick="retryErrors('${k}')">↻ Thử lại các mục lỗi</button>
         <button class="sm" onclick="clearJobs('${k}')">🧹 Dọn danh sách</button>
       </div>
       <div class="bulk" id="${k}-bulk" hidden>
@@ -861,7 +982,12 @@ function initWorkspace(k) {
   ['dragover', 'dragenter'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
   ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
   drop.addEventListener('drop', (e) => addFiles(k, e.dataTransfer.files));
-  ['textPrompts', 'commonPrompt', 'count'].forEach((id) => E(k, id).addEventListener('input', () => renderSum(k)));
+  // Giữ lại chữ đang gõ dở khi tải lại trang / cập nhật tool.
+  ['textPrompts', 'commonPrompt'].forEach((id) => { E(k, id).value = localStorage.getItem(`tm_draft_${k}_${id}`) || ''; });
+  ['textPrompts', 'commonPrompt', 'count'].forEach((id) => E(k, id).addEventListener('input', () => { renderSum(k); saveDraft(k); }));
+  E(k, 'count').addEventListener('change', () => { E(k, 'count').value = getCount(k); renderSum(k); });
+  E(k, 'splitSeg').querySelectorAll('button').forEach((b) => b.onclick = () => setSplit(k, b.dataset.v));
+  setSplit(k, localStorage.getItem('tm_split_' + k) || 'blank', true);
   const ta = E(k, 'textPrompts');
   ta.addEventListener('scroll', () => { E(k, 'back').scrollTop = ta.scrollTop; });
   new ResizeObserver(() => { E(k, 'back').style.height = ta.offsetHeight + 'px'; E(k, 'back').scrollTop = ta.scrollTop; }).observe(ta);
@@ -891,8 +1017,18 @@ function renderOpts(k) {
   if (KIND[k].durations) E(k, 'durs').innerHTML = DURS.map(([v, l]) => `<button class="${f.duration === v ? 'on' : ''}" onclick="wsForms.${k}.duration='${v}';renderOpts('${k}');renderSum('${k}')">⏱ ${l}</button>`).join('');
 }
 function step(k, d) { const c = E(k, 'count'); c.value = Math.max(1, Math.min(20, (+c.value || 1) + d)); renderSum(k); }
-// Các prompt cách nhau bằng dòng trống; 1 prompt có thể viết nhiều dòng.
-const splitPrompts = (s) => s.split(/\n\s*\n/).map((x) => x.split('\n').map((l) => l.trim()).filter(Boolean).join('\n')).filter(Boolean);
+const MAX_COUNT = 20;
+const getCount = (k) => Math.max(1, Math.min(MAX_COUNT, Math.floor(+E(k, 'count').value) || 1));
+function saveDraft(k) { try { for (const id of ['textPrompts', 'commonPrompt']) localStorage.setItem(`tm_draft_${k}_${id}`, E(k, id).value); } catch {} }
+// Cách tách prompt: 'blank' = cách nhau 1 dòng trống (prompt viết được nhiều dòng), 'line' = mỗi dòng 1 prompt.
+const splitMode = {};
+function setSplit(k, v, init) {
+  splitMode[k] = v;
+  localStorage.setItem('tm_split_' + k, v);
+  E(k, 'splitSeg').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x.dataset.v === v));
+  if (!init) renderSum(k);
+}
+const splitPrompts = (s, mode) => mode === 'line' ? s.split('\n').map((l) => l.trim()).filter(Boolean) : s.split(/\n\s*\n/).map((x) => x.split('\n').map((l) => l.trim()).filter(Boolean).join('\n')).filter(Boolean);
 
 function addFiles(k, files) {
   for (const f of files) {
@@ -924,7 +1060,7 @@ function renderForm(k) {
 // Danh sách sẽ tạo: [{prompt, images:[chỉ số ảnh]}]
 function buildItems(k) {
   const f = wsForms[k];
-  if (f.src === 'text') return { items: splitPrompts(E(k, 'textPrompts').value).map((p, i) => ({ prompt: p, images: [], no: i + 1 })), missing: [] };
+  if (f.src === 'text') return { items: splitPrompts(E(k, 'textPrompts').value, splitMode[k]).map((p, i) => ({ prompt: p, images: [], no: i + 1 })), missing: [] };
   if (!f.images.length) return { items: [], missing: [], noImg: true };
   const common = E(k, 'commonPrompt').value.trim();
   const missing = [];
@@ -941,7 +1077,7 @@ function renderEditor(k, count) {
   let n = 0, inP = false;
   const html = ta.value.split('\n').map((line) => {
     if (!line.trim()) { inP = false; return `<div class="ln">${esc(line) || '&nbsp;'}</div>`; }
-    const st = !inP;
+    const st = !inP || splitMode[k] === 'line';
     if (st) n++;
     inP = true;
     return `<div class="ln ${n % 2 ? 'a' : 'b'}${st ? ' st' : ''}">${st ? `<span class="pno">${n}</span>` : ''}${esc(line)}</div>`;
@@ -953,14 +1089,16 @@ function renderEditor(k, count) {
 function renderSum(k) {
   const f = wsForms[k], name = KIND[k].name;
   const { items, missing, noImg } = buildItems(k);
-  const count = Math.max(1, +E(k, 'count').value || 1);
+  const count = getCount(k);
   renderEditor(k, count);
   const n = items.length * count;
   const opt = [f.ratio || 'tỉ lệ tự động', KIND[k].durations ? f.duration + ' giây' : ''].filter(Boolean).join(' · ');
   E(k, 'sum').innerHTML = n ? `Sẽ tạo <b>${n} ${name}</b>${count > 1 ? ` (${items.length} × ${count})` : ''} · ${opt}` : `<span class="mut">${noImg ? 'Chưa chọn ảnh nào' : 'Chưa có Prompt nào'}</span>`;
-  E(k, 'goBtn').textContent = n ? `Tạo ${n} ${name}` : `Tạo ${name}`;
-  E(k, 'goBtn').disabled = !n;
+  E(k, 'goBtn').textContent = sending[k] ? 'Đang gửi…' : n ? `Tạo ${n} ${name}` : `Tạo ${name}`;
+  E(k, 'goBtn').disabled = !n || sending[k];
   const warn = [];
+  if (+E(k, 'count').value > MAX_COUNT) warn.push(`Mỗi prompt tạo tối đa ${MAX_COUNT} bản một lần.`);
+  if (f.src === 'text' && splitMode[k] === 'blank' && items.some((x) => x.prompt.split('\n').length >= 5)) warn.push(`Có prompt dài từ 5 dòng trở lên. Nếu mỗi dòng là một prompt riêng, hãy chọn cách nhau bằng “xuống dòng” ở trên ô nhập.`);
   if (k === 'video' && f.src === 'image' && f.ratio) {
     const off = f.images.map((im, i) => (im.w && nearRatio(im.w, im.h) !== f.ratio ? `số ${i + 1} (${nearRatio(im.w, im.h)})` : null)).filter(Boolean);
     if (off.length) warn.push(`Ảnh ${off.join(', ')} khác tỉ lệ ${f.ratio} đã chọn — khi tạo video từ ảnh, Muse giữ tỉ lệ của ảnh gốc nên video có thể không ra ${f.ratio}.`);
@@ -970,8 +1108,10 @@ function renderSum(k) {
   E(k, 'formWarn').innerHTML = warn.map((w) => `<div class="warnbox">${esc(w)}</div>`).join('');
 }
 
+const sending = { video: false, image: false }; // đang gửi thì khoá nút Tạo, tránh tạo trùng
 async function submitJobs(k) {
-  const f = wsForms[k];
+  if (sending[k]) return;
+  const f = wsForms[k], src = f.src, text0 = E(k, 'textPrompts').value, common0 = E(k, 'commonPrompt').value;
   const { items } = buildItems(k);
   if (!items.length) return;
   const used = [...new Set(items.flatMap((x) => x.images))].sort((a, b) => a - b);
@@ -979,21 +1119,32 @@ async function submitJobs(k) {
   const fd = new FormData();
   fd.append('kind', k);
   fd.append('projectId', curProject);
-  fd.append('items', JSON.stringify(items.map((x) => ({ prompt: x.prompt, images: x.images.map((i) => remap.get(i)) }))));
-  used.forEach((i) => fd.append('images', f.images[i].file));
+  fd.append('items', JSON.stringify(items.map((x) => ({ no: x.no, prompt: x.prompt, images: x.images.map((i) => remap.get(i)) }))));
+  const sent = used.map((i) => f.images[i]);
+  sent.forEach((im) => fd.append('images', im.file));
   fd.append('ratio', f.ratio);
   fd.append('duration', f.duration);
-  fd.append('count', E(k, 'count').value);
-  E(k, 'goBtn').disabled = true;
+  fd.append('count', getCount(k));
+  sending[k] = true;
+  renderSum(k);
   try {
     const r = await api('/api/jobs', { method: 'POST', body: fd });
     toast(`Đã thêm ${r.created} ${KIND[k].name} vào hàng chờ`);
-    if (f.src === 'text') E(k, 'textPrompts').value = '';
-    else { clearImages(k); E(k, 'commonPrompt').value = ''; }
+    // Chỉ dọn phần vừa gửi; chữ hoặc ảnh thêm vào trong lúc gửi thì giữ lại.
+    if (src === 'text') { if (E(k, 'textPrompts').value === text0) E(k, 'textPrompts').value = ''; }
+    else {
+      sent.forEach((im) => URL.revokeObjectURL(im.url));
+      f.images = f.images.filter((im) => !sent.includes(im));
+      if (!f.images.length && E(k, 'commonPrompt').value === common0) E(k, 'commonPrompt').value = '';
+      renderForm(k);
+    }
+    saveDraft(k);
+    sending[k] = false;
     filters[k] = 'all';
     await refresh();
     E(k, 'tabs').scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (e) { toast(e.message, true); }
+  sending[k] = false;
   renderSum(k);
 }
 
@@ -1028,8 +1179,8 @@ function renderHist() {
 function useHist(i) {
   const k = histKind, p = state.history[k][i];
   if (wsForms[k].src === 'image') E(k, 'commonPrompt').value = p;
-  else { const t = E(k, 'textPrompts'); t.value = t.value.trim() ? t.value.replace(/\s+$/, '') + '\n\n' + p : p; }
-  renderSum(k);
+  else { const t = E(k, 'textPrompts'); t.value = t.value.trim() ? t.value.replace(/\s+$/, '') + (splitMode[k] === 'line' ? '\n' + p.replace(/\s*\n\s*/g, ' ') : '\n\n' + p) : splitMode[k] === 'line' ? p.replace(/\s*\n\s*/g, ' ') : p; }
+  renderSum(k); saveDraft(k);
   toast('Đã chèn prompt');
 }
 document.addEventListener('click', (e) => { if (!e.target.closest('#histPop')) $('histPop').classList.remove('on'); });
@@ -1159,6 +1310,7 @@ async function applyUpd() {
 function renderStats() {
   const st = state.stats, s = [];
   if (state.settings.paused) s.push(`<span class="chip err">⏸ Đang tạm dừng · <b>${st.queued}</b> chờ</span>`);
+  if (state.hold) s.push(`<span class="chip err" style="white-space:normal" title="${esc(state.hold)}">⚠ ${esc(state.hold)}</span>`);
   if (st.running || (st.queued && !state.settings.paused)) s.push(`<span class="chip run">⏳ <b>${st.running}</b> đang tạo · ${st.queued} chờ</span>`);
   if (st.error) s.push(`<span class="chip err">⚠ <b>${st.error}</b> lỗi</span>`);
   $('stats').innerHTML = s.join('');
@@ -1176,12 +1328,20 @@ async function stopJob(id) {
 }
 const fmtTime = (t) => { const d = new Date(t); return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) + ' ' + d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }); };
 const fileUrl = (j) => '/output/' + [j.dir, j.file].filter(Boolean).map(encodeURIComponent).join('/');
-function jobSig(j, pos) { return [j.status, j.nlog, j.accountName, j.error, j.file, pos].join('|'); }
+// Vì sao mục này đang chờ.
+function waitWhy() {
+  if (state.settings.paused) return '⏸ Hàng chờ đang tạm dừng';
+  if (state.hold) return '⚠ ' + state.hold;
+  if (!state.accounts.some((a) => a.enabled && !a.block && a.status !== 'invalid' && a.status !== 'exhausted')) return '⚠ Chưa có tài khoản dùng được';
+  return '🕒 Đang chờ tài khoản rảnh';
+}
+function jobSig(j, pos) { return [j.status === 'queued' ? waitWhy() : '', j.status, j.nlog, j.accountName, j.error, j.file, pos].join('|'); }
 const ICON = {
   stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
   del: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>',
   dl: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>',
   folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4"/></svg>',
   redo: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg>',
   info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.01"/></svg>',
   play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>',
@@ -1205,7 +1365,7 @@ function jobHTML(j, pos) {
     if (isImg) acts.push(ib('', 'film', 'Tạo video từ ảnh này', `toVideo('${j.id}')`));
     acts.push(ib('', 'redo', 'Tạo thêm 1 bản với cùng Prompt và ảnh', `retry('${j.id}')`));
   }
-  if (j.status === 'error') acts.push(ib('', 'redo', 'Thử lại', `retry('${j.id}')`));
+  if (j.status === 'error') { acts.push(ib('', 'redo', 'Thử lại', `retry('${j.id}')`)); acts.push(ib('', 'edit', 'Sửa prompt rồi thử lại', `editRetry('${j.id}')`)); }
   acts.push(ib('', 'info', 'Xem chi tiết: prompt, ảnh gốc, nhật ký', `showDetail('${j.id}')`));
   const top = `<div class="ov-top"><span class="pill ${JCLS[j.status]}">${j.stopped ? 'Đã dừng' : JS[j.status]}</span><div class="acts">${acts.join('')}</div></div>`;
   const bot = `<div class="ov-bot">${img ? `<img src="${imgUrl}">` : ''}<span>${esc(j.prompt)}</span></div>`;
@@ -1214,9 +1374,9 @@ function jobHTML(j, pos) {
   else if (j.status === 'done') media = `<div class="media"><video data-src="${fileUrl(j)}#t=0.5" preload="metadata" playsinline onloadedmetadata="showRes(this,'${j.id}')"></video>
       ${top}<button class="play" title="Phát" onclick="playVid(this)">${ICON.play}</button>${bot}</div>`;
   else if (j.status === 'running') media = `<div class="media">${top}<div class="st"><div class="spin"></div><div>Muse đang tạo ${name}…</div><div class="small" data-since="${j.startedAt}"></div></div>${bot}</div>`;
-  else if (j.status === 'queued') media = `<div class="media q">${top}<div class="st">🕒 Đang chờ tài khoản rảnh<div class="small">Thứ tự ${pos} trong hàng chờ</div></div>${bot}</div>`;
+  else if (j.status === 'queued') media = `<div class="media q">${top}<div class="st">${esc(waitWhy())}<div class="small">Thứ tự ${pos} trong hàng chờ</div></div>${bot}</div>`;
   else if (j.stopped) media = `<div class="media e">${top}<div class="st">⏹ Đã dừng<div class="small">Bấm Thử lại để chạy lại</div></div>${bot}</div>`;
-  else media = `<div class="media e">${top}<div class="st">⚠️ Không tạo được ${name}<div class="err-msg">${esc(j.error || '')}</div></div>${bot}</div>`;
+  else media = `<div class="media e">${top}<div class="st">⚠️ Không tạo được ${name}<div class="err-msg">${esc(j.error || '')}</div><button class="sm" onclick="editRetry('${j.id}')">✏️ Sửa &amp; thử lại</button></div>${bot}</div>`;
   const [rw, rh] = RSHAPE[j.ratio] || [14, 14];
   return `<div class="job" data-id="${j.id}">${media}
     <div class="jfoot">
@@ -1296,6 +1456,16 @@ const vidObs = new IntersectionObserver((es) => es.forEach((e) => {
   const v = e.target; vidObs.unobserve(v);
   if (v.dataset.src && !v.getAttribute('src')) v.src = v.dataset.src;
 }), { rootMargin: '400px' });
+// Xếp các thẻ đúng thứ tự mà không gỡ thẻ đang đúng chỗ ra — gỡ ra thì video đang phát bị dừng.
+function placeKids(box, kids) {
+  const want = new Set(kids);
+  [...box.children].forEach((el) => { if (!want.has(el)) el.remove(); });
+  kids.forEach((el, i) => {
+    let cur = box.children[i];
+    if (cur !== el && cur?.nextElementSibling === el && !cur.querySelector('.playing') && !cur.classList.contains('playing')) { cur.remove(); cur = box.children[i]; }
+    if (cur !== el) box.insertBefore(el, cur || null);
+  });
+}
 function renderJobs(k, force) {
   const v = state.view[k], K = KIND[k];
   const rendered = v.batches.reduce((n, g) => n + g.jobs.length, 0);
@@ -1336,7 +1506,7 @@ function renderJobs(k, force) {
       if (vd && !vd.getAttribute('src')) vidObs.observe(vd);
       return el;
     });
-    g.lastElementChild.replaceChildren(...cards);
+    placeKids(g.lastElementChild, cards);
     return g;
   });
   const rest = v.total - rendered;
@@ -1346,7 +1516,7 @@ function renderJobs(k, force) {
     m.innerHTML = `<button onclick="moreJobs('${k}')">Xem thêm ${Math.min(rest, PAGE)} ${K.name} (còn ${rest})</button>`;
     out.push(m);
   }
-  box.replaceChildren(...out);
+  placeKids(box, out);
   paintSel(k);
   tickTimers();
 }
@@ -1357,7 +1527,25 @@ function tickTimers() {
   });
 }
 function retry(id) { post(`/api/jobs/${id}/retry`).then(refresh); }
-function delJob(id) { api('/api/jobs/' + id, { method: 'DELETE' }).then(refresh).catch((e) => toast(e.message, true)); }
+async function editRetry(id) {
+  const j = findJob(id);
+  if (!j) return;
+  const p = await dialog({ title: `Sửa prompt #${jno(j)} rồi thử lại`, input: j.prompt, area: true, ok: 'Lưu & thử lại' });
+  if (p === null) return;
+  if (!p) return toast('Prompt đang trống', true);
+  post(`/api/jobs/${id}/retry`, { prompt: p }).then(refresh);
+}
+async function retryErrors(k) {
+  try {
+    const r = await api('/api/jobs/retry-errors', { json: { projectId: curProject, kind: k } });
+    toast(`Thử lại ${r.count} mục` + (r.skipped ? ` · bỏ qua ${r.skipped} mục đã dừng hoặc bị Muse từ chối nội dung (sửa prompt rồi thử lại từng mục)` : ''), !r.count);
+    refresh(true);
+  } catch (e) { toast(e.message, true); }
+}
+async function delJob(id) {
+  const q = findJob(id);
+  if (q && q.status === 'queued' && !(await askConfirm(`Xoá prompt #${jno(q)} khỏi hàng chờ?`, 'Mục này chưa được tạo, xoá rồi sẽ không chạy nữa.'))) return;
+  api('/api/jobs/' + id, { method: 'DELETE' }).then(refresh).catch((e) => toast(e.message, true)); }
 async function clearJobs(k) {
   const c = state.view[k].counts, name = KIND[k].name;
   if (!c.done && !c.error) return toast('Không có gì để dọn');
@@ -1439,7 +1627,7 @@ async function refresh(force) {
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 initWorkspace('video');
 initWorkspace('image');
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeAcc(); $('lightbox').classList.remove('on'); $('detailModal').classList.remove('on'); } });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (accSel.size && !document.querySelector('.on[id$="Modal"], #lightbox.on')) clearSel(); closeAcc(); $('lightbox').classList.remove('on'); $('detailModal').classList.remove('on'); } });
 go(location.hash.slice(1) || 'video'); refresh();
 setInterval(refresh, 2500);
 setInterval(tickTimers, 1000);

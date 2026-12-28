@@ -69,10 +69,12 @@ async function isCheckpoint(page) {
 // Trang hộp thư tạm tool không đọc mã được → bỏ qua link, chỉ đăng nhập bằng mật khẩu.
 const UNREADABLE_OTP = /^https?:\/\/([^/]+\.)?tempmail\.plus(\/|$)/i;
 
-async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 5 * 60000, slot = 0, slots = 1 }) {
+async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 5 * 60000, slot = 0, slots = 1, ctl = {} }) {
   if (UNREADABLE_OTP.test(otpUrl || '')) otpUrl = '';
   const b = await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] });
+  ctl.browser = b; // để người dùng dừng / bỏ qua giữa chừng
   try {
+    if (ctl.cancelled) throw new Error('Đã dừng đăng nhập');
     const ctx = await b.newContext({ viewport: null, locale: 'vi-VN', userAgent: USER_AGENT });
     const page = await ctx.newPage();
     await placeWindow(page, slot, slots).catch(() => {});
@@ -223,9 +225,10 @@ function parseAccLine(line) {
   return { email, password, otpUrl };
 }
 
-// Gắn API vào server. deps: { getAccounts, saveAcc, busy, tick, dropSession, checkAccount, clearStrikes }
+// Gắn API vào server. deps: { getAccounts, saveAcc, busy, tick, dropSession, checkAccount, clearStrikes, getParallel }
+// Trả về { loginState } — tiến độ đăng nhập để giao diện hiển thị.
 function install(app, deps) {
-  const { saveAcc, busy, tick, dropSession, checkAccount, clearStrikes } = deps;
+  const { saveAcc, busy, tick, dropSession, checkAccount, clearStrikes, getParallel } = deps;
   const A = deps.getAccounts;
 
   // Thêm nhiều tài khoản một lượt. Body: { text, group }. Email đã có thì cập nhật mật khẩu/link.
@@ -257,48 +260,102 @@ function install(app, deps) {
   });
 
   // Đăng nhập hàng loạt: mỗi tài khoản một cửa sổ Chromium hiện lên, tool tự điền email/mật khẩu/mã OTP.
-  // Body: { ids? } — mặc định: mọi tài khoản có email mà chưa đăng nhập được (cookie lỗi / chưa đăng nhập).
-  const LOGIN_PARALLEL = 3;
-  const loginQueue = [];
-  let loginRunning = 0;
-  const freeSlots = new Set(Array.from({ length: LOGIN_PARALLEL }, (_, i) => i)); // vị trí cửa sổ trên màn hình
+  // Một "đợt" gồm mọi tài khoản được thêm vào khi đợt đó chưa xong.
+  const waiting = []; // { acc, prev } chờ tới lượt
+  const running = new Map(); // accountId -> { ctl, slot }
+  const usedSlots = new Set(); // vị trí cửa sổ trên màn hình
+  let paused = false, total = 0, done = 0, stopped = 0, failed = [];
+  const idle = () => !waiting.length && !running.size;
+  // Trả tài khoản về trạng thái trước khi đăng nhập (người dùng dừng / bỏ qua).
+  const restore = (acc, prev) => { acc.status = prev.status; acc.lastError = prev.lastError; acc.loginMsg = null; };
+
   function pumpLogin() {
-    while (loginRunning < LOGIN_PARALLEL && loginQueue.length) {
-      const acc = loginQueue.shift();
-      if (!A().includes(acc)) continue;
-      const slot = Math.min(...freeSlots);
-      freeSlots.delete(slot);
-      loginRunning++;
+    while (!paused && running.size < getParallel() && waiting.length) {
+      const { acc, prev } = waiting.shift();
+      if (!A().includes(acc)) { total--; continue; } // đã bị xoá khi đang chờ
+      let slot = 0;
+      while (usedSlots.has(slot)) slot++;
+      usedSlots.add(slot);
+      const ctl = { cancelled: false };
+      running.set(acc.id, { ctl, slot });
       busy.add(acc.id);
       acc.status = 'login'; acc.lastError = null; acc.loginMsg = 'Đang mở trình duyệt…';
-      tick();
-      autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; }, slot, slots: LOGIN_PARALLEL })
+      autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; }, slot, slots: Math.max(getParallel(), slot + 1), ctl })
         .then(async (cookie) => {
           acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null; clearStrikes(acc);
           await dropSession(acc);
+          done++;
           return true;
         })
-        .catch((e) => { acc.status = 'invalid'; acc.lastError = 'Đăng nhập lỗi: ' + e.message; return false; })
+        .catch((e) => {
+          if (ctl.cancelled) { restore(acc, prev); stopped++; return false; }
+          acc.status = 'invalid'; acc.lastError = 'Đăng nhập lỗi: ' + e.message;
+          failed.push({ id: acc.id, error: e.message });
+          return false;
+        })
         .then((ok) => {
           acc.loginMsg = null;
           busy.delete(acc.id);
-          freeSlots.add(slot);
-          loginRunning--;
+          usedSlots.delete(slot);
+          running.delete(acc.id);
           saveAcc();
           if (ok) checkAccount(acc); else tick();
+          if (idle()) paused = false;
           pumpLogin();
         });
     }
   }
+  function cancelRunning(id) {
+    const r = running.get(id);
+    if (!r) return;
+    r.ctl.cancelled = true;
+    if (r.ctl.browser) r.ctl.browser.close().catch(() => {});
+  }
+  function dropWaiting(pred) {
+    for (let i = waiting.length - 1; i >= 0; i--) {
+      if (!pred(waiting[i].acc)) continue;
+      const [w] = waiting.splice(i, 1);
+      restore(w.acc, w.prev);
+      stopped++;
+    }
+  }
+
+  const canLogin = (a) => a.email && (a.password || a.otpUrl) && !busy.has(a.id) && a.status !== 'login';
+  // Body: { ids? } — mặc định: mọi tài khoản có email mà chưa đăng nhập được (cookie lỗi / chưa đăng nhập).
   app.post('/api/accounts/login-all', (req, res) => {
     const { ids } = req.body || {};
-    const list = (ids && ids.length ? A().filter((a) => ids.includes(a.id)) : A().filter((a) => a.status === 'invalid'))
-      .filter((a) => a.email && (a.password || a.otpUrl) && !busy.has(a.id) && !loginQueue.includes(a));
-    if (!list.length) return res.status(400).json({ error: 'Không có tài khoản nào cần đăng nhập (cần email kèm mật khẩu hoặc link OTP)' });
-    list.forEach((a) => { a.status = 'login'; a.loginMsg = 'Đang chờ tới lượt…'; loginQueue.push(a); });
+    const want = ids && ids.length ? A().filter((a) => ids.includes(a.id)) : A().filter((a) => a.status === 'invalid' || (a.block && a.block.cookie));
+    const list = want.filter(canLogin);
+    if (!list.length) return res.status(400).json({ error: 'Không có tài khoản nào đăng nhập tự động được (cần email kèm mật khẩu hoặc link OTP, và không đang chạy)' });
+    if (idle()) { total = 0; done = 0; stopped = 0; failed = []; paused = false; }
+    failed = failed.filter((f) => { const again = list.some((a) => a.id === f.id); if (again) total--; return !again; });
+    list.forEach((acc) => {
+      waiting.push({ acc, prev: { status: acc.status, lastError: acc.lastError } });
+      acc.status = 'login'; acc.loginMsg = 'Đang chờ tới lượt…';
+    });
+    total += list.length;
     pumpLogin();
-    res.json({ count: list.length });
+    tick();
+    res.json({ count: list.length, skipped: want.length - list.length });
   });
+  // Điều khiển đợt đăng nhập. action: pause (cửa sổ đang mở làm cho xong), resume, stop, skip (kèm id), dismiss (ẩn kết quả).
+  app.post('/api/accounts/login-ctl', (req, res) => {
+    const { action, id } = req.body || {};
+    if (action === 'pause') paused = !idle();
+    else if (action === 'resume') paused = false;
+    else if (action === 'stop') { dropWaiting(() => true); [...running.keys()].forEach(cancelRunning); paused = false; }
+    else if (action === 'skip') { dropWaiting((a) => a.id === id); cancelRunning(id); }
+    else if (action === 'dismiss') { if (idle()) { total = 0; failed = []; } }
+    else return res.status(400).json({ error: 'Thao tác không hợp lệ' });
+    if (idle()) paused = false;
+    saveAcc();
+    pumpLogin();
+    tick();
+    res.json({ ok: true });
+  });
+
+  const loginState = () => (total > 0 ? { active: !idle(), paused, total, done, stopped, failed, running: running.size, waiting: waiting.length } : null);
+  return { loginState, pumpLogin };
 }
 
 module.exports = { ENABLED, install, autoLogin, readOtp, parseAccLine, closePopups };

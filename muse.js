@@ -4,6 +4,7 @@
 const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
+const { readReply } = require('./reply');
 
 const MUSE_URL = 'https://muse.ai/';
 const INPUT_SEL = 'textarea[placeholder]';
@@ -169,6 +170,29 @@ class MuseSession {
     throw new Error('Muse không nhận tin nhắn (đã thử gửi 3 lần)');
   }
 
+  // Chờ ô chat nhận đủ ảnh và nút Gửi bật lên, để không gửi prompt khi còn thiếu ảnh.
+  async waitAttached(want) {
+    const page = this.page;
+    const end = Date.now() + 60000;
+    let st = { got: 0, ready: false };
+    while (Date.now() < end) {
+      await page.waitForTimeout(500);
+      st = await page.evaluate((sel) => {
+        const box = document.querySelector(sel);
+        let f = box && box.closest('form');
+        for (let i = 0, e = box; !f && e && i < 4; i++) { e = e.parentElement; if (i === 3) f = e; }
+        if (!f) return { got: 0, ready: false };
+        const lab = (b) => b.getAttribute('aria-label') || '';
+        const btns = [...f.querySelectorAll('button')];
+        const send = btns.find((b) => /^(Gửi|Send)/i.test(lab(b)));
+        const rm = btns.filter((b) => /^(Gỡ|Xoá|Xóa|Remove|Delete)\b.*(file|tệp|attachment|ảnh|image)/i.test(lab(b))).length;
+        return { got: Math.max(rm, f.querySelectorAll('img').length), ready: !send || !(send.disabled || send.getAttribute('aria-disabled') === 'true') };
+      }, INPUT_SEL);
+      if (st.got >= want && st.ready) return page.waitForTimeout(1000);
+    }
+    throw new Error(`Muse chưa nhận đủ ảnh tham chiếu (${st.got}/${want}) sau 60 giây`);
+  }
+
   // Đọc "Mức sử dụng" trong Cài đặt của Muse (số liệu này đi qua kênh mã hoá nên phải đọc từ giao diện).
   async readUsage() {
     await this.open();
@@ -200,6 +224,60 @@ class MuseSession {
     await page.waitForTimeout(400);
     if (raw.err) throw new Error(raw.err);
     return parseUsage(raw.text);
+  }
+
+  // Mở hộp thoại "Đặt lại Muse", điền tên tác nhân và trả về nút xác nhận (CHƯA bấm).
+  // Không đọc được tên hoặc nút không bật thì báo lỗi, không đoán.
+  async openReset() {
+    await this.open();
+    const page = this.page, t = { timeout: 10000 };
+    // Chờ trang ổn định: bấm sớm quá thì trang vẽ lại và menu tự đóng.
+    await page.getByText(/^(Đã kết nối|Connected)$/).first().waitFor({ state: 'visible', timeout: 60000 }).catch(() => {});
+    await page.waitForTimeout(2000);
+    await this.dismissDialogs();
+    const name = await page.evaluate(() => {
+      const on = /^(Đã kết nối|Connected)$/;
+      let el = [...document.querySelectorAll('body *')].find((e) => !e.children.length && on.test(e.textContent.trim()));
+      for (let i = 0; i < 8 && el; i++) {
+        el = el.parentElement;
+        const l = ((el && el.innerText) || '').split('\n').map((x) => x.trim()).filter(Boolean);
+        const n = l.findIndex((x) => on.test(x));
+        if (n > 0) return l[n - 1];
+      }
+      return '';
+    });
+    if (!name) throw new Error('Không đọc được tên tác nhân (Muse chưa kết nối xong)');
+    const gear = page.locator('button[aria-haspopup="menu"][aria-label="Cài đặt"], button[aria-haspopup="menu"][aria-label="Settings"]').first();
+    const item = page.getByRole('menuitem', { name: /Cài đặt|Settings/ }).first();
+    for (let i = 0; i < 3 && !(await item.isVisible()); i++) {
+      await gear.click(t);
+      await item.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+    }
+    await item.click(t);
+    await page.getByRole('dialog').first().getByText(/^(Kiểm soát dữ liệu|Data controls?)$/).first().click(t);
+    await page.getByRole('button', { name: /^(Đặt lại Muse|Reset Muse)$/ }).click(t);
+    const dlg = page.getByRole('dialog').filter({ hasText: /Không thể hoàn tác|can(no|')t be undone|cannot be undone/i }).last();
+    await dlg.locator('input').fill(name, t);
+    await page.waitForTimeout(500);
+    const btn = dlg.locator('button').filter({ hasText: /Đặt lại|Reset/ });
+    if ((await btn.count()) !== 1 || !(await btn.isEnabled(t))) throw new Error(`Muse không nhận tên tác nhân "${name}"`);
+    return btn;
+  }
+
+  // Đặt lại Muse: xoá VĨNH VIỄN lịch sử chat, file, nhiệm vụ của tài khoản trên Muse. Cookie vẫn dùng được.
+  async reset(log = () => {}) {
+    log('Mở hộp thoại Đặt lại Muse…');
+    const btn = await this.openReset();
+    log('Đang đặt lại, chờ Muse sẵn sàng…');
+    const page = this.page;
+    const swapped = page.waitForResponse((r) => /\/api\/hatch\/replace-vm/.test(r.url()), { timeout: 90000 }).catch(() => null);
+    await btn.click({ timeout: 10000 });
+    const r = await swapped;
+    if (!r) throw new Error('Đã bấm Đặt lại nhưng không thấy Muse xác nhận');
+    if (!r.ok()) throw new Error(`Muse từ chối đặt lại (mã ${r.status()})`);
+    await page.waitForTimeout(3000);
+    await page.getByText(/^(Đã kết nối|Connected)$/).first().waitFor({ state: 'visible', timeout: 60000 }).catch(() => {});
+    await page.waitForTimeout(2000);
   }
 
   async close() {
@@ -273,9 +351,6 @@ class MuseSession {
     }, marker);
   }
 
-  // Muse trả lời bằng chữ thay vì tạo (hết lượt, không hỗ trợ khu vực, từ chối nội dung…).
-  static REFUSAL = /chưa tạo được|không tạo được|không thể tạo|giới hạn|không khả dụng|thử lại sau|vi phạm|chính sách|không hỗ trợ|can'?t (create|generate|make)|cannot (create|generate|make)|couldn'?t (create|generate|make)|unable to|limit|not available|unavailable|try again later|policy/i;
-
   async generate({ kind = 'video', prompt, images = [], outDir, fileBase, timeoutMs, log }) {
     const what = kind === 'image' ? 'ảnh' : 'video';
     await this.open();
@@ -286,7 +361,7 @@ class MuseSession {
     if (images.length) {
       log(`Đính ${images.length} ảnh tham chiếu`);
       await page.setInputFiles(FILE_SEL, images);
-      await page.waitForTimeout(2500 + images.length * 1500);
+      await this.waitAttached(images.length);
     }
 
     await this.sendPrompt(prompt, log);
@@ -328,9 +403,10 @@ class MuseSession {
       }
       // Muse đã trả lời xong (chữ đứng yên ~9 giây) mà là lời từ chối → báo lỗi ngay, không chờ hết giờ.
       const r = clean(lastReply);
-      if (stable >= 3 && r && MuseSession.REFUSAL.test(r)) {
+      const no = stable >= 3 && r ? readReply(r) : null;
+      if (no) {
         log(`Muse trả lời: ${r.slice(0, 1000)}`);
-        const e = new Error(`Muse không tạo ${what}: ${r.slice(0, 300)}`);
+        const e = new Error(`Muse không tạo ${what}: ${no.text}`);
         throw e;
       }
     }
@@ -361,6 +437,20 @@ class MuseSession {
     const file = path.join(outDir, `${fileBase}${ext}`);
     fs.writeFileSync(file, buf);
     return { file, size: buf.length };
+  }
+}
+
+// Trình duyệt có vào được muse.ai không (dùng đúng đường mạng/proxy của Chromium). Trang lỗi 5xx = Muse đang trục trặc.
+async function museReachable(headless = true) {
+  let ctx = null;
+  try {
+    ctx = await (await getBrowser(headless)).newContext({ userAgent: USER_AGENT });
+    const r = await (await ctx.newPage()).goto(MUSE_URL, { waitUntil: 'commit', timeout: 20000 });
+    return !!r && r.status() < 500;
+  } catch {
+    return false;
+  } finally {
+    if (ctx) await ctx.close().catch(() => {});
   }
 }
 
@@ -426,4 +516,4 @@ async function openAccountBrowser(cookieRaw) {
   return last && JSON.stringify(last.map((c) => ({ ...c, expirationDate: c.expires > 0 ? c.expires : undefined })));
 }
 
-module.exports = { MuseSession, parseCookies, parseUsage, shutdown, loginInteractive, openAccountBrowser, MUSE_URL, INPUT_SEL, USER_AGENT };
+module.exports = { MuseSession, museReachable, parseCookies, parseUsage, shutdown, loginInteractive, openAccountBrowser, MUSE_URL, INPUT_SEL, USER_AGENT };

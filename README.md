@@ -90,7 +90,7 @@ Khi cookie hết hạn, thẻ tài khoản báo **Cookie lỗi** và mục Tài 
 
 1. Chọn **Tạo video** hoặc **Tạo ảnh** ở sidebar, chọn hoặc tạo **dự án**.
 2. Chọn **Từ Prompt** hoặc **Từ ảnh**.
-3. Viết prompt — **để 1 dòng trống giữa các prompt**, mỗi prompt tạo 1 video/ảnh.
+3. Viết prompt — mỗi prompt tạo 1 video/ảnh, cách nhau bằng **1 dòng trống** hoặc **xuống dòng** (chọn ngay trên ô nhập).
 4. Chọn tỉ lệ, thời lượng (video), số bản → bấm **Tạo**.
 
 Video/ảnh tạo xong tự lưu vào thư mục `output/<tên dự án>/`. Bấm **📁 Thư mục output** ở sidebar để mở.

@@ -7,7 +7,8 @@ const { execFile, spawn } = require('child_process');
 const os = require('os');
 const IS_WIN = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
-const { MuseSession, parseCookies, shutdown, loginInteractive, openAccountBrowser } = require('./muse');
+const { readReply } = require('./reply');
+const { MuseSession, museReachable, parseCookies, shutdown, loginInteractive, openAccountBrowser } = require('./muse');
 
 const PORT = process.env.PORT || 3456;
 const ROOT = __dirname;
@@ -32,16 +33,30 @@ const MAX_GOOD_FAILS = 3; // mục lỗi ở chừng này tài khoản tốt th�
 const GOOD_WINDOW = 24 * 60 * 60 * 1000; // tài khoản tốt = không bị khoá và đã tạo thành công trong 24 tiếng qua
 const LIMIT_BLOCK = 24 * 60 * 60 * 1000; // tài khoản bị giới hạn hoặc bị lỗi khi tạo: khoá 24 tiếng rồi tự mở lại
 
+const WEEK = 7 * 24 * 60 * 60 * 1000;
+// Muse báo hết giới hạn tạo video hàng tuần (tính theo 7 ngày gần nhất) → khoá 7 ngày, các lỗi khác khoá 24 tiếng.
+const isWeekLimit = (b) => b.reason === 'limit' && /giới hạn (tạo )?(video |ảnh |hình ảnh )?(hàng tuần|(trong )?7 ngày)|weekly (video |image )?((creation|generation) )?limit/i.test(b.msg || '');
+const blockUntil = (b) => (b.reason === 'region' ? null : b.at + (isWeekLimit(b) ? WEEK : LIMIT_BLOCK));
+// Số video tool đã tạo bằng tài khoản này trong 7 ngày qua.
+const weekVideos = (a) => (a.videoAt || []).filter((t) => Date.now() - t < WEEK);
+
+// Phân loại lỗi "Muse không tạo video: …" theo câu Muse trả lời; lỗi khác trả về null.
+function replyKind(msg) {
+  const m = /^Muse không tạo [^:]*: ([\s\S]*)/.exec(msg || '');
+  return m ? (readReply(m[1]) || { kind: 'other' }).kind : null;
+}
 // Muse từ chối vì lý do của tài khoản (không phải do prompt) → khoá tài khoản, không giao thêm mục.
 // Trả về 'region' (không hỗ trợ vùng/quốc gia), 'limit' (bị giới hạn lượt tạo) hoặc null.
 function blockReason(msg) {
-  if (!/^Muse không tạo/.test(msg || '')) return null;
-  if (/khu vực|vùng|quốc gia|region|country/i.test(msg)) return 'region';
-  if (/giới hạn|hết lượt|lượt tạo|thử lại sau|ngày mai|24 ?(giờ|h)|limit|quota|try again later|tomorrow/i.test(msg)) return 'limit';
-  return null;
+  const k = replyKind(msg);
+  return k === 'limit' || k === 'region' ? k : null;
 }
-// Lỗi chắc chắn không phải của tài khoản: Muse từ chối nội dung prompt, hoặc máy không đọc/ghi được file.
-const notAccountFault = (msg) => /^Muse không tạo/.test(msg || '') || /\b(ENOENT|ENOSPC|EACCES|EPERM|EROFS)\b/.test(msg || '');
+// Lỗi chắc chắn do mục này: Muse nói rõ nội dung vi phạm, hoặc thiếu / không đọc được ảnh tham chiếu.
+// Từ chối chung chung ("mình chưa tạo được") không tính ở đây: có thể do tài khoản.
+const isJobFault = (msg) => replyKind(msg) === 'content' || /\b(ENOENT|EACCES|EPERM)\b/.test(msg || '');
+// Máy không ghi được file (đầy ổ, mất quyền ghi thư mục output): mục nào cũng sẽ lỗi → tạm dừng hàng chờ.
+const isDiskFault = (msg) => /\b(ENOSPC|EDQUOT|EROFS)\b/.test(msg || '') || (/\b(EACCES|EPERM)\b/.test(msg || '') && msg.includes(OUTPUT));
+
 // Xoá số lần lỗi (vừa mở khoá / có cookie mới): tài khoản được thử lại cả các mục từng lỗi ở nó.
 function clearStrikes(acc) {
   acc.strikes = 0;
@@ -62,6 +77,8 @@ function forgiveJob(job) {
 }
 function unblock(acc) {
   clearStrikes(acc);
+  delete acc.autoResetAt;
+  delete acc.resetErr;
   delete acc.block;
   acc.status = acc.usage ? (acc.usage.exhausted ? 'exhausted' : 'ok') : 'new';
   acc.lastError = null;
@@ -69,7 +86,7 @@ function unblock(acc) {
 
 let accounts = load(ACC_FILE, []);
 let jobs = load(JOB_FILE, []);
-let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0, paused: false, maxThreads: 0 }, load(SET_FILE, {}));
+let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0, paused: false, maxThreads: 0, loginParallel: 3 }, load(SET_FILE, {}));
 const HIST_FILE = path.join(DATA, 'history.json');
 let history = Object.assign({ video: [], image: [] }, load(HIST_FILE, {}));
 // Job đang chạy dở khi tắt tool → đưa về hàng chờ.
@@ -78,6 +95,10 @@ jobs.forEach((j) => {
   if (!j.batch) j.batch = `old-${j.kind}-${Math.floor(j.createdAt / 60000)}`;
   if (j.status === 'running') j.status = 'queued';
   (j.images || []).forEach((i) => { if (!i.file && i.path) i.file = path.basename(i.path); });
+});
+// Lần đầu có bộ đếm video 7 ngày: lấy từ các mục đã xong còn trong danh sách.
+accounts.forEach((a) => {
+  if (!a.videoAt) a.videoAt = jobs.filter((j) => j.status === 'done' && j.kind === 'video' && j.accountId === a.id && Date.now() - j.finishedAt < WEEK).map((j) => j.finishedAt);
 });
 // Nhật ký mỗi mục nằm ở file riêng data/logs/<id>.log, không nằm trong jobs.json cho nhẹ.
 const LOGS = path.join(DATA, 'logs');
@@ -192,8 +213,9 @@ const busy = new Set(); // accountId đang chạy job hoặc đang kiểm tra
 
 const publicAcc = (a) => ({
   id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, status: a.status, lastError: a.lastError,
+  resetting: resetting.get(a.id) || null, resetMsg: resetMsg.get(a.id) || null, resetErr: a.resetErr || null, resetAt: a.resetAt || null,
   strikes: a.strikes || 0, done: a.done || 0, busy: busy.has(a.id), usage: a.usage || null,
-  block: a.block ? { ...a.block, until: a.block.reason !== 'region' ? a.block.at + LIMIT_BLOCK : null } : null, lastOkAt: a.lastOkAt || null,
+  block: a.block ? { ...a.block, until: blockUntil(a.block), week: isWeekLimit(a.block) } : null, weekVideos: weekVideos(a).length, lastOkAt: a.lastOkAt || null,
   running: jobs.find((j) => j.status === 'running' && j.accountId === a.id)?.id || null,
   email: a.email || '', hasPass: !!a.password, hasOtp: !!a.otpUrl, loginMsg: a.loginMsg || null,
 });
@@ -231,7 +253,11 @@ async function readUsage(acc, soft) {
     acc.status = acc.usage.exhausted ? 'exhausted' : 'ok';
     acc.lastError = acc.usage.exhausted ? 'Đã hết hạn mức sử dụng' : null;
   } catch (e) {
-    if (/cookie/i.test(e.message)) { if (!soft) acc.status = 'invalid'; acc.lastError = e.message; await dropSession(acc); }
+    if (/cookie/i.test(e.message)) {
+      await dropSession(acc);
+      if (!soft && (await isOnline())) acc.status = 'invalid'; // mất mạng thì chưa kết luận cookie lỗi
+      acc.lastError = e.message;
+    }
     else acc.lastError = 'Không đọc được hạn mức: ' + e.message;
     throw e;
   } finally {
@@ -239,13 +265,93 @@ async function readUsage(acc, soft) {
   }
 }
 
+// ---- Đặt lại Muse (xoá vĩnh viễn dữ liệu của tài khoản trên muse.ai) ----
+const RESET_PARALLEL = 3;
+const resetQueue = [];
+const resetting = new Map(); // accountId -> 'wait' | 'run'. Có mặt ở đây thì không nhận mục mới.
+const resetMsg = new Map();
+function queueReset(list) {
+  const add = list.filter((a) => !resetting.has(a.id) && a.status !== 'invalid' && a.status !== 'login' && a.cookie);
+  add.forEach((a) => { resetting.set(a.id, 'wait'); resetQueue.push(a); });
+  pumpReset();
+  return add.length;
+}
+function pumpReset() {
+  for (let i = 0; i < resetQueue.length && !stopping; ) {
+    if ([...resetting.values()].filter((v) => v === 'run').length >= RESET_PARALLEL) return;
+    const acc = resetQueue[i];
+    if (!accounts.includes(acc)) { resetQueue.splice(i, 1); resetting.delete(acc.id); continue; }
+    if (busy.has(acc.id)) { i++; continue; } // đang kiểm tra / đang chạy: chờ xong rồi mới đặt lại
+    resetQueue.splice(i, 1);
+    runReset(acc);
+  }
+  if (resetQueue.length && !stopping) setTimeout(pumpReset, 2000);
+}
+async function runReset(acc) {
+  busy.add(acc.id);
+  resetting.set(acc.id, 'run');
+  try {
+    await getSession(acc).reset((m) => resetMsg.set(acc.id, m));
+    acc.resetAt = Date.now();
+    delete acc.resetErr;
+    if (acc.block && acc.block.reason === 'region') { delete acc.block; acc.status = 'new'; acc.lastError = null; } // cho chạy thử lại
+    await readUsage(acc, true).catch(() => {});
+  } catch (e) {
+    if (!stopping) acc.resetErr = e.message.split('\n')[0].slice(0, 300);
+  } finally {
+    await dropSession(acc);
+    resetting.delete(acc.id);
+    resetMsg.delete(acc.id);
+    busy.delete(acc.id);
+    saveAcc();
+    pumpReset();
+    tick();
+  }
+}
+// Lỗi vùng/quốc gia thì tự đặt lại rồi chạy tiếp. Vừa đặt lại mà chưa tạo được gì đã lỗi vùng nữa thì thôi, giữ khoá.
+const canAutoReset = (acc) => !acc.autoResetAt || (acc.lastOkAt || 0) > acc.autoResetAt;
+
+// ---- Tạm giữ hàng chờ khi mất mạng hoặc sắp đầy ổ ----
+let offlineSince = 0, probing = null, probeOk = { at: 0, ok: true };
+// Nhiều tài khoản cùng lỗi một lúc thì chỉ dò mạng 1 lần.
+function isOnline() {
+  if (Date.now() - probeOk.at < 5000) return Promise.resolve(probeOk.ok);
+  if (!probing) probing = museReachable(settings.headless).then((ok) => { probeOk = { at: Date.now(), ok }; probing = null; return ok; });
+  return probing;
+}
+const notifyHold = (msg) => { if (settings.notify) systemNotify('NextTool - Muse AI', 'Hàng chờ đang tạm giữ', msg); };
+const RETRY_ONLINE = +process.env.TM_RETRY_ONLINE || 30000;
+function goOffline() {
+  if (offlineSince) return;
+  offlineSince = Date.now();
+  notifyHold('Không vào được muse.ai, có mạng lại sẽ tự chạy tiếp');
+  const again = () => setTimeout(async () => {
+    if (stopping) return;
+    if (await isOnline()) { offlineSince = 0; tick(); } else again();
+  }, RETRY_ONLINE);
+  again();
+}
+const MIN_FREE = +process.env.TM_MIN_FREE || 1024 ** 3; // ổ còn dưới 1 GB thì không nhận mục mới, dọn xong tự chạy tiếp
+let diskLow = false;
+function checkDisk() {
+  let free = Infinity;
+  try { const st = fs.statfsSync(OUTPUT); free = st.bavail * st.bsize; } catch {}
+  const low = free < MIN_FREE;
+  if (low && !diskLow) notifyHold('Ổ đĩa còn dưới 1 GB, dọn bớt sẽ tự chạy tiếp');
+  diskLow = low;
+  return low;
+}
+const holdMsg = () => (settings.paused ? settings.pauseReason || null
+  : offlineSince ? 'Không vào được muse.ai — có mạng lại sẽ tự chạy tiếp'
+  : diskLow ? 'Ổ đĩa còn dưới 1 GB — dọn bớt sẽ tự chạy tiếp' : null);
+
 async function checkAccount(acc, auto) {
   if (busy.has(acc.id)) return;
   busy.add(acc.id);
   const prev = acc.status;
   acc.status = 'checking';
   try { await readUsage(acc, auto); } catch { if (acc.status === 'checking') acc.status = prev === 'checking' ? 'new' : prev; }
-  finally { busy.delete(acc.id); saveAcc(); tick(); }
+  finally { await dropSession(acc); busy.delete(acc.id); saveAcc(); tick(); } // kiểm tra xong thì đóng trang cho nhẹ máy
 }
 
 async function runJob(acc, job) {
@@ -264,7 +370,7 @@ async function runJob(acc, job) {
     fs.appendFile(logFile(job.id), `${new Date().toLocaleTimeString('vi-VN')} ${m}\n`, () => {});
   };
   saveJobs();
-  let requeue = false;
+  let requeue = false, autoReset = false;
   try {
     const s = getSession(acc);
     log(`Tài khoản "${acc.name}" nhận job (lần ${job.attempts})`);
@@ -301,6 +407,7 @@ async function runJob(acc, job) {
     acc.lastError = null;
     acc.done = (acc.done || 0) + 1;
     acc.lastOkAt = Date.now();
+    if (job.kind !== 'image') acc.videoAt = [...weekVideos(acc), Date.now()];
     log(`Xong: ${job.file} (${(r.size / 1048576).toFixed(1)} MB)`);
     acc.strikes = 0;
     acc.strikeJobs = [];
@@ -324,8 +431,13 @@ async function runJob(acc, job) {
       acc.block = { reason, at: Date.now(), msg: e.message };
       acc.status = 'limited';
       acc.lastError = e.message;
-      log(`Tài khoản "${acc.name}" ${reason === 'region' ? 'không được hỗ trợ ở vùng/quốc gia này' : 'bị giới hạn lượt tạo'} → khoá tài khoản, chuyển sang tài khoản khác`);
+      log(`Tài khoản "${acc.name}" ${reason === 'region' ? 'không được hỗ trợ ở vùng/quốc gia này' : isWeekLimit(acc.block) ? 'đã hết giới hạn tạo video hàng tuần' : 'bị giới hạn lượt tạo'} → khoá tài khoản${reason === 'region' ? '' : isWeekLimit(acc.block) ? ' 7 ngày' : ' 24 tiếng'}, chuyển sang tài khoản khác`);
       requeue = true;
+      if (reason === 'region') {
+        autoReset = canAutoReset(acc);
+        log(autoReset ? `Tự đặt lại Muse của "${acc.name}" để thử lại` : `"${acc.name}" vừa đặt lại mà vẫn lỗi vùng → giữ khoá`);
+        if (autoReset) acc.autoResetAt = Date.now();
+      }
       await dropSession(acc); // tài khoản bị khoá thì đóng trình duyệt, không để chạy ngầm
     } else {
       // Không ra video: xem có phải do hết hạn mức không.
@@ -333,7 +445,20 @@ async function runJob(acc, job) {
       if (acc.status === 'exhausted') {
         log(`Tài khoản "${acc.name}" đã hết hạn mức → chuyển sang tài khoản khác`);
         requeue = true;
-      } else if (notAccountFault(e.message)) {
+      } else if (isDiskFault(e.message)) {
+        requeue = true;
+        settings.paused = true;
+        settings.pauseReason = 'Không ghi được file vào ổ đĩa: ' + e.message.slice(0, 200);
+        save(SET_FILE, settings);
+        log('Không ghi được file → tạm dừng hàng chờ, mục này quay lại hàng chờ');
+        notifyHold('Không ghi được file, đã tạm dừng hàng chờ');
+        await dropSession(acc);
+      } else if (!isJobFault(e.message) && !replyKind(e.message) && !(await isOnline())) {
+        requeue = true; // mất mạng / Muse trục trặc: không phải lỗi của tài khoản hay prompt
+        log('Không vào được muse.ai → chờ có mạng lại rồi chạy tiếp, không tính lỗi');
+        goOffline();
+        await dropSession(acc);
+      } else if (isJobFault(e.message)) {
         job.status = 'error';
         job.error = e.message;
         await dropSession(acc); // trang có thể đang ở trạng thái lạ, mở lại cho lần sau
@@ -367,6 +492,7 @@ async function runJob(acc, job) {
     }
     }
   } finally {
+    if (acc.status === 'exhausted') await dropSession(acc); // hết hạn mức thì đóng trang cho nhẹ máy
     job.stopReq = false;
     if (requeue) {
       job.status = 'queued';
@@ -375,6 +501,7 @@ async function runJob(acc, job) {
     }
     job.finishedAt = job.status === 'queued' ? null : Date.now();
     busy.delete(acc.id);
+    if (autoReset) queueReset([acc]);
     if (job.status !== 'queued') notifyBatch(job.batch);
     saveJobs();
     saveAcc();
@@ -479,9 +606,9 @@ async function writeZip(out, files) {
 }
 
 function usable(a) {
-  if (!a.enabled || busy.has(a.id) || a.status === 'invalid' || a.status === 'login') return false;
+  if (!a.enabled || busy.has(a.id) || resetting.has(a.id) || a.status === 'invalid' || a.status === 'login') return false;
   if (a.block) {
-    if (a.block.reason !== 'region' && Date.now() - a.block.at > LIMIT_BLOCK) { unblock(a); saveAcc(); }
+    if (a.block.reason !== 'region' && Date.now() > blockUntil(a.block)) { unblock(a); saveAcc(); }
     else return false;
   }
   if (a.status === 'exhausted') {
@@ -500,12 +627,13 @@ const queueOrder = () => jobs.filter((j) => j.status === 'queued').sort((a, b) =
 
 // Mỗi tài khoản chạy 1 job một lúc; nhiều tài khoản chạy song song.
 function tick() {
-  if (stopping || settings.paused) return; // tạm dừng hàng chờ: không nhận mục mới, mục đang chạy vẫn chạy tiếp
+  if (stopping || settings.paused || offlineSince) return; // tạm dừng hàng chờ: không nhận mục mới, mục đang chạy vẫn chạy tiếp
   // Số luồng tối đa (0 = không giới hạn): chỉ dùng chừng ấy tài khoản cùng lúc, tài khoản nào bị khoá thì lấy tài khoản kế tiếp.
   const max = settings.maxThreads || 0;
   let running = jobs.filter((j) => j.status === 'running').length;
   let queue = queueOrder();
   if (!queue.length) return;
+  if (checkDisk()) return;
   let live = 0;
   for (const acc of accounts) {
     if (max && running >= max) return;
@@ -520,7 +648,7 @@ function tick() {
   }
   // Không còn gì đang chạy mà mọi tài khoản dùng được đều đã thử các mục còn lại → báo lỗi.
   // Không còn tài khoản nào dùng được thì để mục nằm chờ.
-  if (running || busy.size || !live || accounts.some((a) => a.enabled && a.status === 'login')) return;
+  if (running || busy.size || resetting.size || !live || accounts.some((a) => a.enabled && a.status === 'login')) return;
   for (const j of queue) {
     j.status = 'error';
     j.error = `Đã thử ở ${j.tried.length} tài khoản đều lỗi. Lỗi cuối: ${j.lastErr}`;
@@ -565,12 +693,13 @@ function buildView(pid, kind, filter, limit, qpos) {
     if (matchFilter(filter, j)) g.vis.push(j);
   }
   // Lượt đang chạy lên trước, còn lại mới nhất trước; trong lượt giữ thứ tự tạo.
-  const ordered = [...groups.values()].filter((g) => g.vis.length).sort((a, b) => (b.live - a.live) || (b.tMax - a.tMax));
+  const ordered = [...groups.values()].filter((g) => g.vis.length).sort((a, b) => (!!b.n.running - !!a.n.running) || (b.live - a.live) || (b.tMax - a.tMax));
   let total = 0, left = limit;
   const batches = [];
   for (const g of ordered) {
     total += g.vis.length;
     if (left <= 0) continue;
+    if (g.n.running) g.vis.sort((a, b) => (b.status === 'running') - (a.status === 'running')); // mục đang tạo lên đầu, còn lại giữ thứ tự
     const page = g.vis.slice(0, left);
     left -= page.length;
     batches.push({ b: g.b, n: g.n, t0: g.t0, jobs: page.map((j) => (j.status === 'queued' ? { ...j, pos: qpos.get(j.id) } : j)) });
@@ -595,7 +724,7 @@ app.get('/api/state', (req, res) => {
   const flt = (v) => (v in FILTERS ? v : 'all');
   res.json({
     accounts: accounts.map(publicAcc), projects: projects.map((p) => ({ ...p, counts: pc.get(p.id) })), project: pid,
-    stats, settings, history, platform: process.platform, update, disk: diskInfo(), autoLogin: autoLoginOn,
+    stats, settings, hold: holdMsg(), history, platform: process.platform, update, disk: diskInfo(), autoLogin: autoLoginOn, login: loginCtl ? loginCtl.loginState() : null,
     view: { video: buildView(pid, 'video', flt(q.vf), lim(q.vn), qpos), image: buildView(pid, 'image', flt(q.if), lim(q.in), qpos) },
   });
 });
@@ -703,10 +832,11 @@ app.post('/api/accounts/login', async (req, res) => {
 // Tự đăng nhập bằng email / mật khẩu / link OTP: toàn bộ nằm trong autologin.js.
 // Tắt tạm: đặt ENABLED = false trong file đó. Bỏ hẳn hoặc thay cơ chế khác: xoá/thay file đó, phần còn lại của tool vẫn chạy.
 let autoLoginOn = false;
+let loginCtl = null; // { loginState, pumpLogin } khi autologin.js đang bật
 try {
   const al = require('./autologin');
   if (al.ENABLED) {
-    al.install(app, { getAccounts: () => accounts, saveAcc, busy, tick, dropSession, checkAccount, clearStrikes });
+    loginCtl = al.install(app, { getAccounts: () => accounts, saveAcc, busy, tick, dropSession, checkAccount, clearStrikes, getParallel: () => settings.loginParallel });
     autoLoginOn = true;
   }
 } catch (e) {
@@ -784,9 +914,43 @@ app.post('/api/accounts/group', (req, res) => {
   res.json({ ok: true, count: list.length });
 });
 
+const CHECK_PARALLEL = 5;
+// Kiểm tra nhiều tài khoản: xếp hàng, mỗi lúc chỉ mở vài trang chứ không mở tất cả.
+const checkQueue = [];
+let checking = 0;
+function pumpCheck() {
+  while (!stopping && checking < CHECK_PARALLEL && checkQueue.length) {
+    const a = checkQueue.shift();
+    if (!accounts.includes(a) || busy.has(a.id) || a.status === 'login') continue;
+    checking++;
+    checkAccount(a).finally(() => { checking--; pumpCheck(); });
+  }
+}
+function queueCheck(list) {
+  const add = list.filter((a) => !busy.has(a.id) && a.status !== 'login');
+  checkQueue.push(...add.filter((a) => !checkQueue.includes(a)));
+  pumpCheck();
+  return add.length;
+}
 app.post('/api/accounts/check-all', (req, res) => {
-  accounts.filter((a) => a.enabled && !busy.has(a.id)).forEach(checkAccount);
-  res.json({ ok: true });
+  res.json({ ok: true, count: queueCheck(accounts.filter((a) => a.enabled)) });
+});
+
+// Thao tác với nhiều tài khoản đã chọn. Body: { ids, action: check | unblock | reset | enable | disable | group, group? }
+app.post('/api/accounts/bulk-act', (req, res) => {
+  const { ids, action, group = '' } = req.body || {};
+  const want = new Set(ids || []);
+  const list = accounts.filter((a) => want.has(a.id));
+  let n = list.length;
+  if (action === 'check') n = queueCheck(list);
+  else if (action === 'unblock') { const b = list.filter((a) => a.block && !busy.has(a.id) && a.status !== 'login'); b.forEach(unblock); n = b.length; }
+  else if (action === 'reset') n = queueReset(list.filter((a) => !busy.has(a.id)));
+  else if (action === 'enable' || action === 'disable') list.forEach((a) => { a.enabled = action === 'enable'; });
+  else if (action === 'group') list.forEach((a) => { a.group = String(group).trim(); });
+  else return res.status(400).json({ error: 'Thao tác không hợp lệ' });
+  saveAcc();
+  tick();
+  res.json({ count: n, skipped: list.length - n });
 });
 
 // Xoá nhiều tài khoản một lúc. Tài khoản đang bận thì bỏ qua.
@@ -881,18 +1045,30 @@ app.post('/api/jobs/:id/retry', (req, res) => {
   if (j.status === 'done') {
     // Tạo lại = thêm 1 job mới cùng thông số, giữ video cũ.
     jobs.push(resetJob({ ...j, id: crypto.randomUUID(), file: null, dir: null, size: null, startedAt: null, createdAt: Date.now() }));
-  } else resetJob(j);
+  } else {
+    const pr = String((req.body && req.body.prompt) || '').trim(); // "Sửa & thử lại"
+    if (pr && pr !== j.prompt) {
+      j.prompt = pr;
+      const k = j.kind === 'image' ? 'image' : 'video';
+      history[k] = [pr, ...history[k].filter((x) => x !== pr)].slice(0, 300);
+      save(HIST_FILE, history);
+    }
+    resetJob(j);
+  }
   saveJobs();
   tick();
   res.json({ ok: true });
 });
 
 app.post('/api/jobs/retry-errors', (req, res) => {
-  const pid = req.body && req.body.projectId;
-  jobs.filter((j) => j.status === 'error' && (!pid || j.projectId === pid)).forEach(resetJob);
+  const { projectId: pid, kind } = req.body || {};
+  const errs = jobs.filter((j) => j.status === 'error' && (!pid || j.projectId === pid) && (!kind || (j.kind || 'video') === kind));
+  // Mục người dùng tự dừng và mục Muse từ chối vì nội dung thì không chạy lại hàng loạt (chạy lại y nguyên cũng vô ích).
+  const again = errs.filter((j) => !j.stopped && replyKind(j.error || '') !== 'content');
+  again.forEach(resetJob);
   saveJobs();
   tick();
-  res.json({ ok: true });
+  res.json({ count: again.length, skipped: errs.length - again.length });
 });
 
 app.delete('/api/jobs/:id', (req, res) => {
@@ -960,14 +1136,15 @@ app.delete('/api/projects/:id', (req, res) => {
 });
 
 app.post('/api/settings', (req, res) => {
-  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB, paused, maxThreads } = req.body || {};
-  if (paused !== undefined) { settings.paused = !!paused; setImmediate(tick); }
+  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB, paused, maxThreads, loginParallel } = req.body || {};
+  if (paused !== undefined) { settings.paused = !!paused; delete settings.pauseReason; setImmediate(tick); }
   if (headless !== undefined) settings.headless = !!headless;
   if (wrapPrompt !== undefined) settings.wrapPrompt = !!wrapPrompt;
   if (notify !== undefined) settings.notify = !!notify;
   if (autoPrune !== undefined) { settings.autoPrune = !!autoPrune; pruneOld(); }
   if (warnOutputGB !== undefined) settings.warnOutputGB = Math.max(0, Math.min(100000, Math.round(+warnOutputGB) || 0));
   if (maxThreads !== undefined) { settings.maxThreads = Math.max(0, Math.min(100, Math.round(+maxThreads) || 0)); setImmediate(tick); }
+  if (loginParallel !== undefined) { settings.loginParallel = Math.max(1, Math.min(5, Math.round(+loginParallel) || 3)); if (loginCtl) setImmediate(loginCtl.pumpLogin); }
   if (timeoutMin) settings.timeoutMin = Math.max(1, Math.min(60, +timeoutMin));
   save(SET_FILE, settings);
   res.json(settings);
@@ -1056,6 +1233,7 @@ app.get('/api/update', async (req, res) => {
 });
 app.post('/api/update/apply', async (req, res) => {
   if (update.busy) return res.status(409).json({ error: 'Đang cập nhật' });
+  if (resetting.size) return res.status(409).json({ error: 'Đang đặt lại Muse — chờ xong rồi cập nhật' });
   if (jobs.some((j) => j.status === 'running')) return res.status(409).json({ error: 'Đang có video/ảnh đang tạo — chờ xong rồi cập nhật' });
   update.busy = true;
   try {

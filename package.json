@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "1.6.0",
+  "version": "2.0.0",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Tài khoản lỗi không rõ nguyên nhân (cookie, lỗi trang, hết giờ chờ) được thử tiếp prompt khác, lỗi 3 prompt liên tiếp mới khoá 24 tiếng và cảnh báo. Prompt lỗi xuống cuối hàng chờ và chuyển tài khoản khác; lỗi ở 3 tài khoản đang chạy tốt thì báo lỗi do prompt. Chờ ô chat giảm còn 30 giây."
+  "changelog": "Trang Tài khoản mới: tạm dừng, dừng, bỏ qua, thử lại khi đăng nhập hàng loạt; bấm thẻ để chọn, lọc, tìm và thao tác hàng loạt. Thêm Đặt lại Muse, tự đặt lại khi lỗi vùng/quốc gia (xoá lịch sử chat Muse của tài khoản đó). Hết giới hạn video tuần thì khoá 7 ngày. Sửa lỗi tạo trùng, đánh số sai; thêm Sửa & thử lại prompt lỗi, mỗi dòng 1 prompt."
 }
