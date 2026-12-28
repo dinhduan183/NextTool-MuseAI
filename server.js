@@ -8,6 +8,8 @@ const os = require('os');
 const IS_WIN = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
 const { readReply } = require('./reply');
+const { resetTime } = require('./quota');
+const { writeSafe, backupDaily, loadAccounts } = require('./store');
 const { MuseSession, museReachable, parseCookies, shutdown, loginInteractive, openAccountBrowser } = require('./muse');
 
 const PORT = process.env.PORT || 3456;
@@ -24,7 +26,8 @@ const SET_FILE = path.join(DATA, 'settings.json');
 const load = (f, d) => {
   try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; }
 };
-const save = (f, v) => fs.writeFileSync(f, JSON.stringify(v, null, 2));
+const save = (f, v) => writeSafe(f, JSON.stringify(v, null, 2));
+const BACKUP = path.join(DATA, 'backup');
 
 const USAGE_TTL = 30 * 60 * 1000; // kiểm tra lại hạn mức nếu số liệu cũ hơn 30 phút
 const EXHAUSTED_RECHECK = 6 * 60 * 60 * 1000; // tài khoản hết hạn mức: 6 tiếng thử lại 1 lần
@@ -36,7 +39,34 @@ const LIMIT_BLOCK = 24 * 60 * 60 * 1000; // tài khoản bị giới hạn hoặ
 const WEEK = 7 * 24 * 60 * 60 * 1000;
 // Muse báo hết giới hạn tạo video hàng tuần (tính theo 7 ngày gần nhất) → khoá 7 ngày, các lỗi khác khoá 24 tiếng.
 const isWeekLimit = (b) => b.reason === 'limit' && /giới hạn (tạo )?(video |ảnh |hình ảnh )?(hàng tuần|(trong )?7 ngày)|weekly (video |image )?((creation|generation) )?limit/i.test(b.msg || '');
-const blockUntil = (b) => (b.reason === 'region' ? null : b.at + (isWeekLimit(b) ? WEEK : LIMIT_BLOCK));
+const blockUntil = (b) => (b.reason === 'region' ? null : b.until || b.at + LIMIT_BLOCK);
+// Hết hạn mức tuần (Muse từ chối, hoặc chạm mức % người dùng đặt): nghỉ tới ngày Muse reset. Muse chỉ ghi ngày, không ghi giờ,
+// nên từ 0 giờ ngày đó tài khoản VẪN TẮT, tool đọc hạn mức mỗi 1 tiếng, thấy % tụt xuống mới bật.
+// block.since = lúc bắt đầu chờ (tới ngày reset), block.until = lần kiểm tra kế tiếp.
+// block.retry = % đã tụt mà Muse vẫn từ chối: đọc % không biết được, nghỉ 1 tiếng rồi cho chạy thử.
+const RESET_CHECK = 60 * 60 * 1000;
+const RESET_LATE = 24 * 60 * 60 * 1000; // chờ quá chừng này mà % chưa tụt thì báo Cần kiểm tra
+const isWeekBlock = (b) => b.reason === 'quota' || isWeekLimit(b);
+function weekWait(a) {
+  const now = Date.now(), r = resetTime(a.usage), t = r || (a.lastOkAt ? a.lastOkAt + WEEK : now);
+  const w = { used: a.usage?.planUsed, resetOn: r || undefined, until: Math.max(now + RESET_CHECK, t) };
+  if (t <= now) w.since = t;
+  return w;
+}
+// Mức % tự tắt. Chế độ Tự động (usageAuto): 0 = không tự tắt theo %, chạy tới khi Muse từ chối thì nghỉ.
+const quotaLim = () => (settings.usageAuto ? 0 : settings.usageLimit || 0);
+// Vừa đọc hạn mức xong (hoặc đổi mức % trong Cài đặt): tự tắt khi chạm mức, tự mở khi Muse đã reset.
+function applyQuota(a) {
+  const u = a.usage, b = a.block, lim = quotaLim();
+  if (!u || u.planUsed === undefined) return;
+  if (b && isWeekBlock(b)) {
+    const next = b.resetOn && resetTime(u) > b.resetOn + RESET_LATE / 2 && u.planUsed < (lim || 60); // Muse đã chuyển sang ngày reset của tuần sau
+    if (next || u.planUsed < (b.used === undefined ? 30 : b.used)) { delete a.block; a.resetSeenAt = Date.now(); }
+  }
+  if (a.block && a.block.reason === 'quota' && (!lim || u.planUsed < lim)) delete a.block;
+  if (a.quotaSkip && (!lim || a.quotaSkip !== u.reset)) delete a.quotaSkip; // sang tuần mới
+  if (!a.block && lim && u.planUsed >= lim && !a.quotaSkip) a.block = { reason: 'quota', at: Date.now(), ...weekWait(a) };
+}
 // Số video tool đã tạo bằng tài khoản này trong 7 ngày qua.
 const weekVideos = (a) => (a.videoAt || []).filter((t) => Date.now() - t < WEEK);
 
@@ -64,7 +94,7 @@ function clearStrikes(acc) {
   if (acc.block && acc.block.reason === 'error') delete acc.block;
   for (const j of jobs) if (j.status === 'queued' && j.tried) j.tried = j.tried.filter((id) => id !== acc.id);
 }
-const isGood = (a) => !a.block && Date.now() - (a.lastOkAt || 0) < GOOD_WINDOW;
+const isGood = (a) => (!a.block || a.block.reason === 'quota') && Date.now() - (a.lastOkAt || 0) < GOOD_WINDOW;
 // Đã kết luận lỗi do prompt: bỏ lần lỗi mà mục này gây ra cho các tài khoản, mở lại tài khoản bị khoá vì nó.
 function forgiveJob(job) {
   for (const a of accounts) {
@@ -83,10 +113,27 @@ function unblock(acc) {
   acc.status = acc.usage ? (acc.usage.exhausted ? 'exhausted' : 'ok') : 'new';
   acc.lastError = null;
 }
+// Người dùng gạt công tắc BẬT: bỏ mọi lý do đang tắt và cho chạy lại. Mất đăng nhập thì làm như nút Kiểm tra. Trả về kết quả smartCheck.
+function turnOn(acc) {
+  acc.enabled = true;
+  if (busy.has(acc.id) || acc.status === 'login') return null;
+  const bad = acc.status === 'invalid', lost = !!(acc.block && acc.block.cookie), u = acc.usage;
+  if (acc.block || acc.status === 'exhausted') {
+    if (u && quotaLim() && u.planUsed >= quotaLim()) acc.quotaSkip = u.reset; // cố ý chạy tiếp trong tuần này
+    unblock(acc);
+    if (bad) { acc.status = 'invalid'; acc.lastError = 'Mất đăng nhập, cookie có thể đã hết hạn'; }
+  }
+  return bad || lost || (u && u.exhausted) ? smartCheck([acc]) : null;
+}
 
-let accounts = load(ACC_FILE, []);
+const loadedAcc = loadAccounts(ACC_FILE, BACKUP);
+let accounts = loadedAcc.data;
+if (loadedAcc.note) console.error(loadedAcc.note);
+const backupNow = () => { try { if (accounts.length) backupDaily(ACC_FILE, BACKUP); } catch (e) { if (e.code !== 'ENOENT') console.error('Không sao lưu được tài khoản:', e.message); } };
+if (!loadedAcc.note) backupNow(); // file vừa hỏng thì chờ ghi lại bản lành rồi mới sao lưu
+setInterval(backupNow, 60 * 60 * 1000);
 let jobs = load(JOB_FILE, []);
-let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0, paused: false, maxThreads: 0, loginParallel: 3 }, load(SET_FILE, {}));
+let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0, paused: false, maxThreads: 0, loginParallel: 3, usageLimit: 60, usageAuto: false }, load(SET_FILE, {}));
 const HIST_FILE = path.join(DATA, 'history.json');
 let history = Object.assign({ video: [], image: [] }, load(HIST_FILE, {}));
 // Job đang chạy dở khi tắt tool → đưa về hàng chờ.
@@ -120,6 +167,14 @@ jobs.forEach((j) => {
 accounts.forEach((a) => {
   if (a.status === 'checking') a.status = a.block ? 'limited' : a.usage ? 'ok' : 'new';
   if (a.status === 'login') { a.status = 'invalid'; a.lastError = 'Đăng nhập bị ngắt giữa chừng'; a.loginMsg = null; }
+  // Bản cũ tính 7 ngày từ lúc báo lỗi → tính lại theo ngày Muse đặt lại hạn mức.
+  if (a.block && !a.block.until && isWeekLimit(a.block)) a.block.until = resetTime(a.usage) || (a.lastOkAt || a.block.at) + WEEK;
+  if (a.usage && (a.block || resetTime(a.usage) > Date.now())) {
+    const had = !!a.block;
+    applyQuota(a);
+    if (had && !a.block && a.status === 'limited') a.status = a.usage.exhausted ? 'exhausted' : 'ok';
+    if (!had && a.block && a.status !== 'invalid') a.status = 'limited';
+  }
 });
 
 // Dự án: mỗi dự án có danh sách video và thư mục output riêng.
@@ -151,9 +206,67 @@ jobs.forEach((j) => {
 });
 const saveProj = () => save(PROJ_FILE, projects);
 saveProj();
-fs.writeFileSync(JOB_FILE, JSON.stringify(jobs));
+writeSafe(JOB_FILE, JSON.stringify(jobs));
 
 const saveAcc = () => save(ACC_FILE, accounts);
+if (loadedAcc.note) saveAcc();
+
+// Mỗi video/ảnh tốn bao nhiêu % hạn mức tuần, đo từ các lượt đã chạy. Khoá: "video:5", "video:10", "image:".
+const COST_FILE = path.join(DATA, 'costs.json');
+const COST0 = { 'video:5': 3, 'video:10': 6.7 }; // số ban đầu, đo từ các tài khoản đã dùng tháng 12/2026
+let costs = load(COST_FILE, {});
+const costKey = (j) => `${j.kind || 'video'}:${j.duration || ''}`;
+function addCost(j, before, after) {
+  if (!before || !after || before.planUsed === undefined || after.planUsed === undefined || before.reset !== after.reset || after.checkedAt <= before.checkedAt) return;
+  const d = after.planUsed - before.planUsed;
+  if (d < 0 || d > 40) return; // vừa reset, hoặc có dùng thêm ở ngoài tool
+  const k = costKey(j);
+  costs[k] = [...(Array.isArray(costs[k]) ? costs[k] : []), d].slice(-15); // chỉ giữ 15 lượt gần nhất, Muse đổi cách tính thì theo kịp
+  save(COST_FILE, costs);
+}
+// Chưa đủ 3 lượt đo thì bù bằng số ban đầu.
+function costTable() {
+  const t = {};
+  for (const k of new Set([...Object.keys(COST0), ...Object.keys(costs)])) {
+    const c = Array.isArray(costs[k]) ? costs[k] : [], w = COST0[k] ? Math.max(0, 3 - c.length) : 0;
+    if (c.length + w >= 3) t[k] = { pct: Math.max(0.2, (c.reduce((x, y) => x + y, 0) + w * (COST0[k] || 0)) / (c.length + w)), n: c.length };
+  }
+  return t;
+}
+// Nhật ký tài khoản hết lượt tuần: lúc đó dùng bao nhiêu %, tuần đó làm được mấy video, Muse từ chối hay tool tự tắt.
+// Hạn mức của Muse không cố định, nhờ đây mà biết Muse đang siết lại.
+const LIMIT_FILE = path.join(DATA, 'limits.json');
+let limits = load(LIMIT_FILE, []);
+function noteLimit(a, refused) {
+  const u = a.usage, now = Date.now();
+  if (!u || u.planUsed === undefined || now - u.checkedAt > 5 * 60000) return; // số liệu cũ thì không ghi
+  const start = Math.max(now - WEEK, (resetTime(u) || 0) - WEEK);
+  limits = limits.filter((x) => now - x.at < 60 * 24 * 3600000 && !(x.acc === a.id && now - x.at < WEEK / 2)); // mỗi tài khoản 1 dòng mỗi tuần
+  limits.push({ at: now, acc: a.id, pct: u.planUsed, videos: (a.videoAt || []).filter((t) => t >= start).length, refused });
+  save(LIMIT_FILE, limits);
+}
+// Mức % mà Muse thật sự từ chối gần đây (số giữa của ít nhất 3 tài khoản khác nhau, 14 ngày), chỉ tính khi thấp hơn mức tự tắt.
+// Dưới 10% thì bỏ qua: đó là Muse chưa kịp mở lại sau reset, không phải mức giới hạn.
+function limitSeen() {
+  const lim = quotaLim() || 100, now = Date.now();
+  const last = new Map(limits.filter((x) => x.refused && x.pct >= 10 && x.pct < lim && now - x.at < 2 * WEEK).map((x) => [x.acc, x]));
+  if (last.size < 3) return null;
+  const v = [...last.values()].slice(-9), p = v.map((x) => x.pct).sort((x, y) => x - y);
+  return { pct: p[Math.floor((p.length - 1) / 2)], n: v.length, ask: v.filter((x) => x.at > (settings.limitAskAt || 0)).length >= 3 };
+}
+// Trung bình số video mỗi tài khoản làm được tới lúc hết lượt: 7 ngày qua và 7 ngày trước đó.
+function limitStats() {
+  const now = Date.now(), avg = (from, to) => { const v = limits.filter((x) => x.videos && now - x.at >= from && now - x.at < to); return v.length ? { n: v.length, videos: Math.round((v.reduce((s, x) => s + x.videos, 0) / v.length) * 10) / 10 } : null; };
+  return { now: avg(0, WEEK), prev: avg(WEEK, 2 * WEEK) };
+}
+// Lần reset kế tiếp. Hạn mức không dùng hết sẽ mất khi reset nên tài khoản nào reset trước thì chạy trước.
+function nextReset(a) {
+  let r = resetTime(a.usage);
+  if (!r) return Infinity; // chưa có số liệu: chạy sau cùng
+  while (r <= Date.now()) r += WEEK;
+  return r;
+}
+const byReset = (a, b) => { const x = nextReset(a), y = nextReset(b); return x === y ? 0 : x < y ? -1 : 1; };
 // Lưu danh sách: gom các thay đổi trong 2 giây thành 1 lần ghi, ghi ra file tạm rồi đổi tên (không chặn tool, không hỏng file nếu tắt giữa chừng).
 let jobsTimer = null, jobsWriting = false, jobsAgain = false;
 async function writeJobs() {
@@ -172,7 +285,7 @@ const flushJobs = () => {
   if (jobsTimer) clearTimeout(jobsTimer);
   jobsTimer = null;
   const tmp = JOB_FILE + '.flush';
-  fs.writeFileSync(tmp, JSON.stringify(jobs));
+  writeSafe(tmp, JSON.stringify(jobs));
   fs.renameSync(tmp, JOB_FILE);
 };
 // Bỏ các mục khỏi danh sách (kèm file nhật ký và ảnh tham chiếu không còn mục nào dùng).
@@ -215,7 +328,7 @@ const publicAcc = (a) => ({
   id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, status: a.status, lastError: a.lastError,
   resetting: resetting.get(a.id) || null, resetMsg: resetMsg.get(a.id) || null, resetErr: a.resetErr || null, resetAt: a.resetAt || null,
   strikes: a.strikes || 0, done: a.done || 0, busy: busy.has(a.id), usage: a.usage || null,
-  block: a.block ? { ...a.block, until: blockUntil(a.block), week: isWeekLimit(a.block) } : null, weekVideos: weekVideos(a).length, lastOkAt: a.lastOkAt || null,
+  block: a.block ? { ...a.block, until: blockUntil(a.block), week: isWeekLimit(a.block), late: !!a.block.since && Date.now() - a.block.since > RESET_LATE } : null, resetSeenAt: a.resetSeenAt || null, nextReset: Number.isFinite(nextReset(a)) ? nextReset(a) : null, resetOn: resetTime(a.usage), over: !!a.quotaSkip, weekVideos: weekVideos(a).length, lastOkAt: a.lastOkAt || null,
   running: jobs.find((j) => j.status === 'running' && j.accountId === a.id)?.id || null,
   email: a.email || '', hasPass: !!a.password, hasOtp: !!a.otpUrl, loginMsg: a.loginMsg || null,
 });
@@ -240,7 +353,7 @@ function getSession(acc) {
 }
 async function dropSession(acc) {
   const s = sessions.get(acc.id);
-  if (s) { await s.close(); sessions.delete(acc.id); }
+  if (s) { sessions.delete(acc.id); await s.close(); } // bỏ khỏi danh sách trước, để việc mới không dùng nhầm trang đang đóng
 }
 
 // Đọc hạn mức của tài khoản. Không tự đổi trạng thái busy (người gọi lo).
@@ -249,7 +362,8 @@ async function readUsage(acc, soft) {
   const s = getSession(acc);
   try {
     acc.usage = await s.readUsage();
-    if (acc.block) { acc.status = 'limited'; return; } // đang bị khoá: giữ nguyên lỗi
+    applyQuota(acc);
+    if (acc.block) { acc.status = 'limited'; return; } // đang tự tắt: giữ nguyên lý do
     acc.status = acc.usage.exhausted ? 'exhausted' : 'ok';
     acc.lastError = acc.usage.exhausted ? 'Đã hết hạn mức sử dụng' : null;
   } catch (e) {
@@ -276,6 +390,18 @@ function queueReset(list) {
   pumpReset();
   return add.length;
 }
+// Bỏ các tài khoản còn đang chờ tới lượt đặt lại (đang chạy dở thì để chạy cho xong).
+function cancelResets(ids) {
+  let n = 0;
+  for (let i = resetQueue.length - 1; i >= 0; i--) {
+    if (ids && !ids.includes(resetQueue[i].id)) continue;
+    resetting.delete(resetQueue[i].id);
+    resetQueue.splice(i, 1);
+    n++;
+  }
+  tick();
+  return n;
+}
 function pumpReset() {
   for (let i = 0; i < resetQueue.length && !stopping; ) {
     if ([...resetting.values()].filter((v) => v === 'run').length >= RESET_PARALLEL) return;
@@ -294,10 +420,17 @@ async function runReset(acc) {
     await getSession(acc).reset((m) => resetMsg.set(acc.id, m));
     acc.resetAt = Date.now();
     delete acc.resetErr;
-    if (acc.block && acc.block.reason === 'region') { delete acc.block; acc.status = 'new'; acc.lastError = null; } // cho chạy thử lại
+    if (acc.block && ['region', 'error'].includes(acc.block.reason)) { // cho chạy thử lại
+      if (acc.block.reason === 'region') acc.autoResetAt = Date.now();
+      clearStrikes(acc);
+      delete acc.block; acc.status = 'new'; acc.lastError = null;
+    }
     await readUsage(acc, true).catch(() => {});
   } catch (e) {
-    if (!stopping) acc.resetErr = e.message.split('\n')[0].slice(0, 300);
+    if (!stopping) {
+      acc.resetErr = e.message.split('\n')[0].slice(0, 300);
+      if (/cookie/i.test(e.message) && (await isOnline())) { acc.status = 'invalid'; acc.lastError = e.message; }
+    }
   } finally {
     await dropSession(acc);
     resetting.delete(acc.id);
@@ -345,17 +478,29 @@ const holdMsg = () => (settings.paused ? settings.pauseReason || null
   : offlineSince ? 'Không vào được muse.ai — có mạng lại sẽ tự chạy tiếp'
   : diskLow ? 'Ổ đĩa còn dưới 1 GB — dọn bớt sẽ tự chạy tiếp' : null);
 
+const askLogin = new Set(); // id tài khoản cần tự đăng nhập lại nếu kiểm tra thấy mất đăng nhập
 async function checkAccount(acc, auto) {
   if (busy.has(acc.id)) return;
   busy.add(acc.id);
   const prev = acc.status;
   acc.status = 'checking';
-  try { await readUsage(acc, auto); } catch { if (acc.status === 'checking') acc.status = prev === 'checking' ? 'new' : prev; }
+  const asked = askLogin.delete(acc.id); // người dùng bấm Kiểm tra: mất đăng nhập thì đăng nhập lại luôn
+  try {
+    await readUsage(acc, auto);
+    if (asked && acc.block && acc.block.cookie) { // vào được Muse nên không còn là lỗi đăng nhập
+      unblock(acc);
+      applyQuota(acc);
+      if (acc.block) acc.status = 'limited';
+    }
+  } catch { if (acc.status === 'checking') acc.status = prev === 'checking' ? 'new' : prev; }
   finally { await dropSession(acc); busy.delete(acc.id); saveAcc(); tick(); } // kiểm tra xong thì đóng trang cho nhẹ máy
+  if (asked && acc.status === 'invalid' && accounts.includes(acc) && loginCtl && loginCtl.canLogin(acc)) loginCtl.startLogin([acc]);
 }
 
+const working = new Set(); // tài khoản đang chiếm 1 luồng: từ lúc nhận mục tới khi đọc lại hạn mức xong và đóng việc
 async function runJob(acc, job) {
   busy.add(acc.id);
+  working.add(acc.id);
   job.status = 'running';
   job.accountId = acc.id;
   job.accountName = acc.name;
@@ -381,8 +526,8 @@ async function runJob(acc, job) {
       if (acc.usage) log(`Hạn mức: đã dùng ${acc.usage.planUsed}%`);
     }
     if (job.stopReq) throw new Error('Đã dừng');
-    if (acc.status === 'exhausted') {
-      log(`Tài khoản "${acc.name}" đã hết hạn mức → chuyển sang tài khoản khác`);
+    if (acc.status === 'exhausted' || acc.block) {
+      log(`Tài khoản "${acc.name}" đã chạm hạn mức tuần → chuyển sang tài khoản khác`);
       requeue = true;
       return;
     }
@@ -390,6 +535,7 @@ async function runJob(acc, job) {
     const fileBase = `${noPart}${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}_${job.id.slice(0, 6)}`;
     const proj = projects.find((p) => p.id === job.projectId) || projects[0];
     job.dir = proj.dir;
+    const before = acc.usage;
     const r = await s.generate({
       kind: job.kind || 'video',
       prompt: buildPrompt(job),
@@ -412,7 +558,7 @@ async function runJob(acc, job) {
     acc.strikes = 0;
     acc.strikeJobs = [];
     // Cập nhật hạn mức sau mỗi video.
-    await readUsage(acc, true).catch(() => {});
+    await readUsage(acc, true).then(() => { addCost(job, before, acc.usage); if (acc.block && acc.block.reason === 'quota') noteLimit(acc, false); }).catch(() => {});
   } catch (e) {
     if (stopping) {
       requeue = true; // đang tắt tool nên trình duyệt bị đóng: không phải lỗi, lần mở sau chạy lại
@@ -428,22 +574,27 @@ async function runJob(acc, job) {
     if (blockReason(e.message)) {
       // Lỗi do tài khoản (bị giới hạn / không hỗ trợ vùng) → khoá tài khoản, mục này chuyển cho tài khoản khác.
       const reason = blockReason(e.message);
+      if (reason === 'limit') await readUsage(acc, true).catch(() => {}); // lấy ngày đặt lại mới nhất
       acc.block = { reason, at: Date.now(), msg: e.message };
+      if (isWeekLimit(acc.block)) {
+        Object.assign(acc.block, weekWait(acc));
+        if (Date.now() - (acc.resetSeenAt || 0) >= RESET_LATE) noteLimit(acc, true);
+        if (Date.now() - (acc.resetSeenAt || 0) < RESET_LATE) Object.assign(acc.block, { retry: true, since: undefined, until: Date.now() + RESET_CHECK }); // vừa reset mà vẫn từ chối
+      }
       acc.status = 'limited';
       acc.lastError = e.message;
-      log(`Tài khoản "${acc.name}" ${reason === 'region' ? 'không được hỗ trợ ở vùng/quốc gia này' : isWeekLimit(acc.block) ? 'đã hết giới hạn tạo video hàng tuần' : 'bị giới hạn lượt tạo'} → khoá tài khoản${reason === 'region' ? '' : isWeekLimit(acc.block) ? ' 7 ngày' : ' 24 tiếng'}, chuyển sang tài khoản khác`);
+      log(`Tài khoản "${acc.name}" ${reason === 'region' ? 'không được hỗ trợ ở vùng/quốc gia này' : isWeekLimit(acc.block) ? 'đã hết giới hạn tạo video hàng tuần' : 'bị giới hạn lượt tạo'} → khoá tài khoản${reason === 'region' ? '' : isWeekLimit(acc.block) ? ` tới ${new Date(acc.block.until).toLocaleString('vi-VN')}` : ' 24 tiếng'}, chuyển sang tài khoản khác`);
       requeue = true;
       if (reason === 'region') {
         autoReset = canAutoReset(acc);
         log(autoReset ? `Tự đặt lại Muse của "${acc.name}" để thử lại` : `"${acc.name}" vừa đặt lại mà vẫn lỗi vùng → giữ khoá`);
-        if (autoReset) acc.autoResetAt = Date.now();
       }
       await dropSession(acc); // tài khoản bị khoá thì đóng trình duyệt, không để chạy ngầm
     } else {
       // Không ra video: xem có phải do hết hạn mức không.
       if (e.timeout) await readUsage(acc, true).catch(() => {});
-      if (acc.status === 'exhausted') {
-        log(`Tài khoản "${acc.name}" đã hết hạn mức → chuyển sang tài khoản khác`);
+      if (acc.status === 'exhausted' || acc.block) {
+        log(`Tài khoản "${acc.name}" đã chạm hạn mức tuần → chuyển sang tài khoản khác`);
         requeue = true;
       } else if (isDiskFault(e.message)) {
         requeue = true;
@@ -492,7 +643,7 @@ async function runJob(acc, job) {
     }
     }
   } finally {
-    if (acc.status === 'exhausted') await dropSession(acc); // hết hạn mức thì đóng trang cho nhẹ máy
+    if (acc.status === 'exhausted' || acc.block) await dropSession(acc); // không chạy tiếp thì đóng trang cho nhẹ máy
     job.stopReq = false;
     if (requeue) {
       job.status = 'queued';
@@ -501,11 +652,13 @@ async function runJob(acc, job) {
     }
     job.finishedAt = job.status === 'queued' ? null : Date.now();
     busy.delete(acc.id);
+    working.delete(acc.id);
     if (autoReset) queueReset([acc]);
     if (job.status !== 'queued') notifyBatch(job.batch);
     saveJobs();
     saveAcc();
-    setImmediate(tick);
+    // Có mục tiếp thì chạy luôn trên trang đang mở; không thì đóng trang, không để trang rảnh chiếm máy.
+    setImmediate(() => { tick(); if (!busy.has(acc.id)) dropSession(acc).catch(() => {}); });
   }
 }
 
@@ -605,17 +758,33 @@ async function writeZip(out, files) {
   await new Promise((ok) => ws.end(ok));
 }
 
+// Tới giờ thì tự mở lại, kể cả khi hàng chờ đang tạm dừng hoặc cookie đã hỏng; mở xong kiểm tra ngay cho số liệu mới.
+function reopen() {
+  const now = Date.now();
+  const due = accounts.filter((a) => a.block && blockUntil(a.block) && now > blockUntil(a.block) && !busy.has(a.id));
+  if (!due.length) return;
+  const probe = [], open = [];
+  for (const a of due) {
+    const b = a.block;
+    if (a.status === 'invalid' || a.status === 'login') { delete a.block; clearStrikes(a); }
+    else if (isWeekBlock(b) && !b.retry && a.enabled) { b.since = b.since || blockUntil(b); b.until = now + RESET_CHECK; probe.push(a); } // kiểm tra trước, bật sau
+    else { unblock(a); if (a.enabled) open.push(a); }
+  }
+  saveAcc();
+  queueCheck(open);
+  if (probe.length) isOnline().then((ok) => {
+    if (ok) return queueCheck(probe.filter((a) => a.block));
+    probe.forEach((a) => { if (a.block) a.block.until = Date.now() + 60000; }); // mất mạng: có mạng lại thì kiểm tra ngay, không chờ 1 tiếng
+  });
+}
 function usable(a) {
   if (!a.enabled || busy.has(a.id) || resetting.has(a.id) || a.status === 'invalid' || a.status === 'login') return false;
-  if (a.block) {
-    if (a.block.reason !== 'region' && Date.now() > blockUntil(a.block)) { unblock(a); saveAcc(); }
-    else return false;
-  }
+  if (a.block) return false; // tới giờ thì reopen() mở lại
   if (a.status === 'exhausted') {
     // Thử kiểm tra lại định kỳ, có thể hạn mức đã được đặt lại.
-    if (Date.now() - Math.max(a.usage?.checkedAt || 0, a.recheckAt || 0) > EXHAUSTED_RECHECK) {
+    if (Date.now() - Math.max(a.usage?.checkedAt || 0, a.recheckAt || 0) > (resetTime(a.usage) && resetTime(a.usage) <= Date.now() ? RESET_CHECK : EXHAUSTED_RECHECK)) {
       a.recheckAt = Date.now();
-      checkAccount(a, true);
+      queueCheck([a]); // xếp hàng, không mở cùng lúc hàng loạt
     }
     return false;
   }
@@ -630,12 +799,12 @@ function tick() {
   if (stopping || settings.paused || offlineSince) return; // tạm dừng hàng chờ: không nhận mục mới, mục đang chạy vẫn chạy tiếp
   // Số luồng tối đa (0 = không giới hạn): chỉ dùng chừng ấy tài khoản cùng lúc, tài khoản nào bị khoá thì lấy tài khoản kế tiếp.
   const max = settings.maxThreads || 0;
-  let running = jobs.filter((j) => j.status === 'running').length;
+  let running = working.size;
   let queue = queueOrder();
   if (!queue.length) return;
   if (checkDisk()) return;
   let live = 0;
-  for (const acc of accounts) {
+  for (const acc of [...accounts].sort(byReset)) { // cùng ngày reset thì theo số thứ tự
     if (max && running >= max) return;
     if (!queue.length) return;
     if (!usable(acc)) continue;
@@ -657,7 +826,7 @@ function tick() {
   new Set(queue.map((j) => j.batch)).forEach(notifyBatch);
   saveJobs();
 }
-setInterval(tick, 60000);
+setInterval(() => { reopen(); tick(); }, 60000);
 
 const app = express();
 app.use(express.json({ limit: '5mb' }));
@@ -709,14 +878,14 @@ function buildView(pid, kind, filter, limit, qpos) {
 app.get('/api/state', (req, res) => {
   const q = req.query;
   const qpos = new Map(queueOrder().map((j, i) => [j.id, i + 1]));
-  const stats = { running: 0, queued: 0, error: 0, active: { video: 0, image: 0 } };
+  const stats = { running: 0, queued: 0, error: 0, active: { video: 0, image: 0 }, need: {} };
   const pc = new Map(projects.map((p) => [p.id, { video: { done: 0, live: false }, image: { done: 0, live: false } }]));
   for (const j of jobs) {
     const k = j.kind || 'video', c = pc.get(j.projectId);
     if (j.status === 'queued') stats.queued++;
     else if (j.status === 'running') stats.running++;
     else if (j.status === 'error') stats.error++;
-    if (isLive(j)) { stats.active[k]++; if (c) c[k].live = true; }
+    if (isLive(j)) { stats.need[costKey(j)] = (stats.need[costKey(j)] || 0) + 1; stats.active[k]++; if (c) c[k].live = true; }
     else if (j.status === 'done' && c) c[k].done++;
   }
   const pid = projects.some((p) => p.id === q.project) ? q.project : projects[projects.length - 1].id;
@@ -724,7 +893,7 @@ app.get('/api/state', (req, res) => {
   const flt = (v) => (v in FILTERS ? v : 'all');
   res.json({
     accounts: accounts.map(publicAcc), projects: projects.map((p) => ({ ...p, counts: pc.get(p.id) })), project: pid,
-    stats, settings, hold: holdMsg(), history, platform: process.platform, update, disk: diskInfo(), autoLogin: autoLoginOn, login: loginCtl ? loginCtl.loginState() : null,
+    stats, settings, costs: costTable(), limitSeen: limitSeen(), limitStats: limitStats(), dataNote: loadedAcc.note, hold: holdMsg(), history, platform: process.platform, update, disk: diskInfo(), autoLogin: autoLoginOn, login: loginCtl ? loginCtl.loginState() : null,
     view: { video: buildView(pid, 'video', flt(q.vf), lim(q.vn), qpos), image: buildView(pid, 'image', flt(q.if), lim(q.in), qpos) },
   });
 });
@@ -836,7 +1005,7 @@ let loginCtl = null; // { loginState, pumpLogin } khi autologin.js đang bật
 try {
   const al = require('./autologin');
   if (al.ENABLED) {
-    loginCtl = al.install(app, { getAccounts: () => accounts, saveAcc, busy, tick, dropSession, checkAccount, clearStrikes, getParallel: () => settings.loginParallel });
+    loginCtl = al.install(app, { getAccounts: () => accounts, saveAcc, busy, tick, dropSession, checkAccount: (a) => { queueCheck([a]); tick(); }, clearStrikes, getParallel: () => settings.loginParallel });
     autoLoginOn = true;
   }
 } catch (e) {
@@ -852,7 +1021,7 @@ app.patch('/api/accounts/:id', async (req, res) => {
   if (password !== undefined) acc.password = String(password);
   if (otpUrl !== undefined) acc.otpUrl = String(otpUrl).trim();
   if (group !== undefined) acc.group = String(group).trim();
-  if (enabled !== undefined) acc.enabled = !!enabled;
+  if (enabled !== undefined) { if (enabled) turnOn(acc); else acc.enabled = false; }
   if (cookie) {
     if (busy.has(acc.id)) return res.status(409).json({ error: 'Tài khoản đang bận, thử lại sau' });
     try { parseCookies(cookie); } catch (e) { return res.status(400).json({ error: e.message }); }
@@ -872,9 +1041,8 @@ app.patch('/api/accounts/:id', async (req, res) => {
 app.post('/api/accounts/:id/check', (req, res) => {
   const acc = accounts.find((a) => a.id === req.params.id);
   if (!acc) return res.status(404).end();
-  if (busy.has(acc.id)) return res.status(409).json({ error: 'Tài khoản đang bận' });
-  checkAccount(acc);
-  res.json({ ok: true });
+  if (busy.has(acc.id) || acc.status === 'login') return res.status(409).json({ error: 'Tài khoản đang bận' });
+  res.json(smartCheck([acc]));
 });
 
 // Mở trình duyệt của tài khoản (cửa sổ riêng, đã đăng nhập). Đóng cửa sổ → lưu cookie mới.
@@ -914,26 +1082,43 @@ app.post('/api/accounts/group', (req, res) => {
   res.json({ ok: true, count: list.length });
 });
 
-const CHECK_PARALLEL = 5;
+const CHECK_PARALLEL = 5; // lúc rảnh
+const CHECK_PARALLEL_BUSY = 2; // đang tạo video/ảnh: nhường máy cho việc chính
+// Số trang kiểm tra được mở lúc này, trừ phần đang dùng để đặt lại Muse. Luôn còn ít nhất 1 để tài khoản chờ reset vẫn được mở lại.
+const checkSlots = () => Math.max(1, (working.size ? CHECK_PARALLEL_BUSY : CHECK_PARALLEL) - [...resetting.values()].filter((v) => v === 'run').length);
 // Kiểm tra nhiều tài khoản: xếp hàng, mỗi lúc chỉ mở vài trang chứ không mở tất cả.
 const checkQueue = [];
 let checking = 0;
 function pumpCheck() {
-  while (!stopping && checking < CHECK_PARALLEL && checkQueue.length) {
+  while (!stopping && checking < checkSlots() && checkQueue.length) {
     const a = checkQueue.shift();
     if (!accounts.includes(a) || busy.has(a.id) || a.status === 'login') continue;
     checking++;
     checkAccount(a).finally(() => { checking--; pumpCheck(); });
   }
 }
+setTimeout(reopen, 1500); // vừa mở tool
 function queueCheck(list) {
   const add = list.filter((a) => !busy.has(a.id) && a.status !== 'login');
   checkQueue.push(...add.filter((a) => !checkQueue.includes(a)));
   pumpCheck();
   return add.length;
 }
+// Nút Kiểm tra: còn đăng nhập thì đọc hạn mức; mất đăng nhập mà có lưu mật khẩu / link OTP thì tự đăng nhập rồi đọc hạn mức.
+// manual = tên các tài khoản phải tự đăng nhập bằng tay.
+function smartCheck(list) {
+  const free = list.filter((a) => !busy.has(a.id) && a.status !== 'login');
+  const lost = free.filter((a) => a.status === 'invalid'), read = free.filter((a) => a.status !== 'invalid');
+  const login = lost.filter((a) => loginCtl && loginCtl.canLogin(a));
+  read.forEach((a) => askLogin.add(a.id));
+  queueCheck(read);
+  if (login.length) loginCtl.startLogin(login);
+  return { count: read.length, login: login.length, manual: lost.filter((a) => !login.includes(a)).map((a) => a.name), skipped: list.length - free.length };
+}
+app.post('/api/accounts/reset-cancel', (req, res) => res.json({ count: cancelResets((req.body || {}).ids) }));
 app.post('/api/accounts/check-all', (req, res) => {
-  res.json({ ok: true, count: queueCheck(accounts.filter((a) => a.enabled)) });
+  const list = accounts.filter((a) => a.enabled);
+  res.json({ ...smartCheck(list), off: accounts.length - list.length });
 });
 
 // Thao tác với nhiều tài khoản đã chọn. Body: { ids, action: check | unblock | reset | enable | disable | group, group? }
@@ -941,16 +1126,18 @@ app.post('/api/accounts/bulk-act', (req, res) => {
   const { ids, action, group = '' } = req.body || {};
   const want = new Set(ids || []);
   const list = accounts.filter((a) => want.has(a.id));
+  const manual = [];
   let n = list.length;
-  if (action === 'check') n = queueCheck(list);
+  if (action === 'check') return res.json(smartCheck(list));
   else if (action === 'unblock') { const b = list.filter((a) => a.block && !busy.has(a.id) && a.status !== 'login'); b.forEach(unblock); n = b.length; }
   else if (action === 'reset') n = queueReset(list.filter((a) => !busy.has(a.id)));
-  else if (action === 'enable' || action === 'disable') list.forEach((a) => { a.enabled = action === 'enable'; });
+  else if (action === 'enable') list.forEach((a) => { const r = turnOn(a); if (r) manual.push(...r.manual); });
+  else if (action === 'disable') list.forEach((a) => { a.enabled = false; });
   else if (action === 'group') list.forEach((a) => { a.group = String(group).trim(); });
   else return res.status(400).json({ error: 'Thao tác không hợp lệ' });
   saveAcc();
   tick();
-  res.json({ count: n, skipped: list.length - n });
+  res.json({ count: n, skipped: list.length - n, manual });
 });
 
 // Xoá nhiều tài khoản một lúc. Tài khoản đang bận thì bỏ qua.
@@ -1136,7 +1323,7 @@ app.delete('/api/projects/:id', (req, res) => {
 });
 
 app.post('/api/settings', (req, res) => {
-  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB, paused, maxThreads, loginParallel } = req.body || {};
+  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB, paused, maxThreads, loginParallel, usageLimit, usageAuto, keepLimit } = req.body || {};
   if (paused !== undefined) { settings.paused = !!paused; delete settings.pauseReason; setImmediate(tick); }
   if (headless !== undefined) settings.headless = !!headless;
   if (wrapPrompt !== undefined) settings.wrapPrompt = !!wrapPrompt;
@@ -1145,6 +1332,20 @@ app.post('/api/settings', (req, res) => {
   if (warnOutputGB !== undefined) settings.warnOutputGB = Math.max(0, Math.min(100000, Math.round(+warnOutputGB) || 0));
   if (maxThreads !== undefined) { settings.maxThreads = Math.max(0, Math.min(100, Math.round(+maxThreads) || 0)); setImmediate(tick); }
   if (loginParallel !== undefined) { settings.loginParallel = Math.max(1, Math.min(5, Math.round(+loginParallel) || 3)); if (loginCtl) setImmediate(loginCtl.pumpLogin); }
+  if (keepLimit) settings.limitAskAt = Date.now(); // người dùng chọn giữ mức cũ: có thêm 3 tài khoản bị từ chối nữa mới hỏi lại
+  if (usageLimit !== undefined || usageAuto !== undefined) {
+    if (usageLimit !== undefined) settings.usageLimit = Math.max(0, Math.min(100, Math.round(+usageLimit) || 0));
+    if (usageAuto !== undefined) settings.usageAuto = !!usageAuto;
+    for (const a of accounts) {
+      if (busy.has(a.id) || !a.usage) continue;
+      const had = !!a.block;
+      if (resetTime(a.usage) > Date.now() || (a.block && a.block.reason === 'quota')) applyQuota(a); // số liệu đã qua ngày đặt lại thì không dùng để tắt
+      if (a.block && !had && a.status !== 'invalid' && a.status !== 'login') a.status = 'limited';
+      if (!a.block && had && a.status === 'limited') a.status = a.usage.exhausted ? 'exhausted' : 'ok';
+    }
+    saveAcc();
+    setImmediate(tick);
+  }
   if (timeoutMin) settings.timeoutMin = Math.max(1, Math.min(60, +timeoutMin));
   save(SET_FILE, settings);
   res.json(settings);

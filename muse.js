@@ -254,9 +254,16 @@ class MuseSession {
       await item.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
     }
     await item.click(t);
-    await page.getByRole('dialog').first().getByText(/^(Kiểm soát dữ liệu|Data controls?)$/).first().click(t);
-    await page.getByRole('button', { name: /^(Đặt lại Muse|Reset Muse)$/ }).click(t);
+    // Hộp Cài đặt có lúc tự vẽ lại và nhảy về mục "Chung" → bấm lại tới khi thấy đúng thứ cần.
+    const tab = page.getByRole('dialog').first().getByText(/^(Kiểm soát dữ liệu|Data controls?)$/).first();
+    const resetBtn = page.getByRole('button', { name: /^(Đặt lại Muse|Reset Muse)$/ });
     const dlg = page.getByRole('dialog').filter({ hasText: /Không thể hoàn tác|can(no|')t be undone|cannot be undone/i }).last();
+    for (let i = 0; i < 5 && !(await dlg.isVisible()); i++) {
+      if (!(await resetBtn.isVisible())) await tab.click({ timeout: 5000 }).catch(() => {});
+      if (!(await resetBtn.waitFor({ state: 'visible', timeout: 3000 }).then(() => true, () => false))) continue;
+      await resetBtn.click({ timeout: 3000 }).catch(() => {});
+      await dlg.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+    }
     await dlg.locator('input').fill(name, t);
     await page.waitForTimeout(500);
     const btn = dlg.locator('button').filter({ hasText: /Đặt lại|Reset/ });
@@ -267,7 +274,14 @@ class MuseSession {
   // Đặt lại Muse: xoá VĨNH VIỄN lịch sử chat, file, nhiệm vụ của tài khoản trên Muse. Cookie vẫn dùng được.
   async reset(log = () => {}) {
     log('Mở hộp thoại Đặt lại Muse…');
-    const btn = await this.openReset();
+    // Chưa bấm xác nhận thì chưa có gì bị xoá nên mở lại từ đầu được; đã bấm rồi thì không bấm lại lần hai.
+    let btn;
+    try { btn = await this.openReset(); } catch (e) {
+      if (/cookie/i.test(e.message)) throw e;
+      log('Muse phản hồi chậm, mở lại trang và thử lần nữa…');
+      await this.close();
+      btn = await this.openReset();
+    }
     log('Đang đặt lại, chờ Muse sẵn sàng…');
     const page = this.page;
     const swapped = page.waitForResponse((r) => /\/api\/hatch\/replace-vm/.test(r.url()), { timeout: 90000 }).catch(() => null);

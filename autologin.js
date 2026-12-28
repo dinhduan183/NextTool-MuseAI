@@ -1,7 +1,7 @@
 // Tự đăng nhập muse.ai bằng email + mật khẩu và/hoặc link lấy mã OTP — tách riêng khỏi phần còn lại của tool.
 //
-// • Tạm tắt tính năng: đặt ENABLED = false (khởi động lại tool). Các nút "Thêm nhiều tài khoản" và
-//   "Đăng nhập hàng loạt" sẽ ẩn; nút đăng nhập trên thẻ tài khoản quay về kiểu tự đăng nhập bằng tay.
+// • Tạm tắt tính năng: đặt ENABLED = false (khởi động lại tool). Mục "Nhiều tài khoản" trong
+//   cửa sổ Thêm tài khoản sẽ ẩn; nút Kiểm tra gặp tài khoản mất đăng nhập thì mở cửa sổ để đăng nhập bằng tay.
 // • Bỏ hẳn hoặc đổi cơ chế khác: xoá / thay file này. server.js chỉ gọi install(app, deps) nếu file có mặt và ENABLED = true.
 //
 // Thông tin đăng nhập (email, mật khẩu, link OTP) lưu cùng cookie trong data/accounts.json trên máy này.
@@ -321,12 +321,9 @@ function install(app, deps) {
   }
 
   const canLogin = (a) => a.email && (a.password || a.otpUrl) && !busy.has(a.id) && a.status !== 'login';
-  // Body: { ids? } — mặc định: mọi tài khoản có email mà chưa đăng nhập được (cookie lỗi / chưa đăng nhập).
-  app.post('/api/accounts/login-all', (req, res) => {
-    const { ids } = req.body || {};
-    const want = ids && ids.length ? A().filter((a) => ids.includes(a.id)) : A().filter((a) => a.status === 'invalid' || (a.block && a.block.cookie));
-    const list = want.filter(canLogin);
-    if (!list.length) return res.status(400).json({ error: 'Không có tài khoản nào đăng nhập tự động được (cần email kèm mật khẩu hoặc link OTP, và không đang chạy)' });
+  // Xếp các tài khoản (đã lọc bằng canLogin) vào đợt đăng nhập. Đăng nhập xong tool tự đọc hạn mức.
+  function startLogin(list) {
+    if (!list.length) return;
     if (idle()) { total = 0; done = 0; stopped = 0; failed = []; paused = false; }
     failed = failed.filter((f) => { const again = list.some((a) => a.id === f.id); if (again) total--; return !again; });
     list.forEach((acc) => {
@@ -336,6 +333,14 @@ function install(app, deps) {
     total += list.length;
     pumpLogin();
     tick();
+  }
+  // Body: { ids? } — mặc định: mọi tài khoản có email mà chưa đăng nhập được (cookie lỗi / chưa đăng nhập).
+  app.post('/api/accounts/login-all', (req, res) => {
+    const { ids } = req.body || {};
+    const want = ids && ids.length ? A().filter((a) => ids.includes(a.id)) : A().filter((a) => a.status === 'invalid' || (a.block && a.block.cookie));
+    const list = want.filter(canLogin);
+    if (!list.length) return res.status(400).json({ error: 'Không có tài khoản nào đăng nhập tự động được (cần email kèm mật khẩu hoặc link OTP, và không đang chạy)' });
+    startLogin(list);
     res.json({ count: list.length, skipped: want.length - list.length });
   });
   // Điều khiển đợt đăng nhập. action: pause (cửa sổ đang mở làm cho xong), resume, stop, skip (kèm id), dismiss (ẩn kết quả).
@@ -355,7 +360,7 @@ function install(app, deps) {
   });
 
   const loginState = () => (total > 0 ? { active: !idle(), paused, total, done, stopped, failed, running: running.size, waiting: waiting.length } : null);
-  return { loginState, pumpLogin };
+  return { loginState, pumpLogin, startLogin, canLogin };
 }
 
 module.exports = { ENABLED, install, autoLogin, readOtp, parseAccLine, closePopups };

@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Trang Tài khoản mới: tạm dừng, dừng, bỏ qua, thử lại khi đăng nhập hàng loạt; bấm thẻ để chọn, lọc, tìm và thao tác hàng loạt. Thêm Đặt lại Muse, tự đặt lại khi lỗi vùng/quốc gia (xoá lịch sử chat Muse của tài khoản đó). Hết giới hạn video tuần thì khoá 7 ngày. Sửa lỗi tạo trùng, đánh số sai; thêm Sửa & thử lại prompt lỗi, mỗi dòng 1 prompt."
+  "changelog": "Hạn mức tuần: tài khoản tự tắt khi hết lượt và tự bật lại sau ngày reset, chọn Tự động hoặc tự đặt mức % trong Cài đặt. Thẻ tài khoản gọn hơn, một nút bật/tắt, gộp Kiểm tra và Đăng nhập. Dự báo còn làm được bao nhiêu video. Đặt lại Muse cho nhiều tài khoản cùng lúc, chạy ổn định hơn. Tự sao lưu danh sách tài khoản 7 ngày."
 }
