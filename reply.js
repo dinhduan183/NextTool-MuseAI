@@ -13,7 +13,20 @@ const stripProgress = (t) =>
 const LIMIT = /(đã |vừa )?(đạt|chạm|vượt)( đến| tới| quá)? (giới hạn|hạn mức)|(đã |vừa )?hết (giới hạn|hạn mức|lượt|quota)|giới hạn (tạo|sử dụng|hàng tuần|hàng ngày)|(giới hạn|hạn mức)[^.]{0,60}đã hết|(reached|hit|exceeded)[^.]{0,40}limit|limit (reached|exceeded)|(weekly|daily|usage|generation|creation) limit|out of (credits|generations)|quota (reached|exceeded)/i;
 const REGION = /(không|chưa)( được)? (khả dụng|hỗ trợ|cung cấp|có mặt|có sẵn|dùng được)[^.]{0,60}(khu vực|vùng|quốc gia)|(khu vực|vùng|quốc gia)( của bạn| này| bạn)[^.]{0,30}(không|chưa)( được)? (khả dụng|hỗ trợ)|(not|isn'?t|unavailable)[^.]{0,60}(your|this) (region|country|location)/i;
 const CONTENT = /vi phạm|chính sách|nguyên tắc cộng đồng|không phù hợp với|nội dung (nhạy cảm|bị cấm|không được phép)|violat|(content|usage|community) (policy|policies|guidelines)/i;
-const REFUSE = /(chưa|không) tạo được|(không|chưa) thể (tạo|dựng)|(không|chưa)( được)? khả dụng|thử lại sau|(can'?t|cannot|can not|couldn'?t|could not|unable to) (create|generate|make)|(not|isn'?t) available|unavailable|try again later/i;
+const REFUSE = /(chưa|không) tạo (được|xong)|(chưa|không) render được|(không|chưa) thể (tạo|dựng)|(không|chưa)( được)? khả dụng|thử lại sau|(can'?t|cannot|can not|couldn'?t|could not|unable to) (create|generate|make)|(not|isn'?t) available|unavailable|try again later/i;
+
+// Muse báo hệ thống quá tải. Sau đó Muse hoặc tự gửi lại yêu cầu (chờ tiếp sẽ có video), hoặc dừng hẳn và hỏi có muốn thử lại không.
+const BUSY = /hệ thống[^.!?]{0,40}(quá tải|đang bận)|(system|service|server|generator)[^.!?]{0,40}(overloaded|busy|at capacity)|overloaded|high demand/i;
+const RESENT = /(đã|đang)( tự)?( được)? (gửi lại|thử lại|tạo lại)|mình sẽ (tự )?thử lại|(i'?ve|i have|i'?m|i am|been|being)( \w+)? (resubmitted|resent|retrying|retried)/gi;
+const GAVE_UP = /thử lại sau|(muốn|có thể)[^.!?]{0,40}(thử|tạo) lại|thử tạo lại (video|ảnh)|(want|like) (me )?to (try|retry)|try again/gi;
+const lastAt = (t, re) => [...t.matchAll(re)].reduce((_, m) => m.index, -1);
+// → null (không quá tải) hoặc { resent: số lần Muse báo đã gửi lại, waiting: Muse còn đang tự tạo lại }. Câu nói sau cùng quyết định.
+function readBusy(raw) {
+  const t = String(raw || '').replace(/\s+/g, ' ');
+  if (!BUSY.test(t)) return null;
+  const at = lastAt(t, RESENT);
+  return { resent: [...t.matchAll(RESENT)].length, waiting: at >= 0 && at > lastAt(t, GAVE_UP) };
+}
 
 // → { kind: 'limit' | 'region' | 'content' | 'other', text } hoặc null nếu Muse không từ chối (đang tạo, nói chuyện…).
 function readReply(raw) {
@@ -27,4 +40,4 @@ function readReply(raw) {
   }
   return null;
 }
-module.exports = { readReply, stripProgress };
+module.exports = { readReply, readBusy, stripProgress };

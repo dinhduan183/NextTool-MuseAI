@@ -4,7 +4,7 @@
 const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
-const { readReply } = require('./reply');
+const { readReply, readBusy } = require('./reply');
 
 const MUSE_URL = 'https://muse.ai/';
 const INPUT_SEL = 'textarea[placeholder]';
@@ -361,11 +361,34 @@ class MuseSession {
         const t = n.textContent.trim();
         if (t && after(n) && n.parentElement && outside(n.parentElement) && n.parentElement.offsetParent !== null) parts.push(t);
       }
-      return { videos, images, pending, reply: parts.join(' ').slice(-4000) };
+      return { videos, images, pending, reply: parts.join(' ').slice(-20000) };
     }, marker);
   }
 
-  async generate({ kind = 'video', prompt, images = [], outDir, fileBase, timeoutMs, log }) {
+  // Muse dừng và hỏi có muốn thử lại: bấm nút "Thử tạo lại…" mới nhất sau tin nhắn của mình; không có nút hoặc bấm không ăn thì nhắn tin.
+  // changed() = khung chat đã có chữ mới sau khi bấm.
+  async retryHere(marker, what, changed, log) {
+    const page = this.page;
+    await this.dismissDialogs(log);
+    const has = await page.evaluate((marker) => {
+      document.querySelectorAll('[data-tm-retry]').forEach((e) => e.removeAttribute('data-tm-retry'));
+      const anchor = document.querySelector(`[data-tm-sent="${marker}"]`);
+      const b = anchor && [...document.querySelectorAll('button')].filter((x) => anchor.compareDocumentPosition(x) & Node.DOCUMENT_POSITION_FOLLOWING
+        && !x.disabled && /^(Thử (tạo )?lại|Try again|Retry)/i.test(x.innerText.trim())).pop();
+      if (b) b.setAttribute('data-tm-retry', '1');
+      return !!b;
+    }, marker);
+    if (has && (await page.locator('[data-tm-retry]').click({ timeout: 5000 }).then(() => true, () => false))) {
+      for (let i = 0; i < 10; i++) {
+        await page.waitForTimeout(1000);
+        if (await changed()) return;
+      }
+    }
+    log('Không bấm được nút thử lại, nhắn tin cho Muse');
+    await this.sendPrompt(`Thử tạo lại ${what} ngay`, log);
+  }
+
+  async generate({ kind = 'video', prompt, images = [], outDir, fileBase, timeoutMs, log, onResent = () => {}, waitUntil = () => 0, busyRetry = 0, onRetry = () => {} }) {
     const what = kind === 'image' ? 'ảnh' : 'video';
     await this.open();
     const page = this.page;
@@ -381,19 +404,31 @@ class MuseSession {
     await this.sendPrompt(prompt, log);
     log(`Đã gửi prompt, đang chờ Muse tạo ${what}…`);
 
-    const deadline = Date.now() + timeoutMs;
+    let deadline = Date.now() + timeoutMs;
     const markDeadline = Date.now() + 30000;
     let marked = false;
     let found = null;
     let lastReply = '';
     let stable = 0; // số lần liên tiếp câu trả lời không đổi
+    let resent = 0; // số lần Muse báo quá tải và đã tự gửi lại yêu cầu
     const norm = (s) => s.replace(/\s+/g, ' ').trim();
     const clean = (raw) => {
       // Bỏ mọi chỗ lặp lại prompt của mình (Muse có thể hiện lại prompt sau tin nhắn), chỉ giữ chữ Muse trả lời.
       const r = norm(raw).split(norm(prompt)).join(' ');
       return norm(r).replace(/^[\s👍]+/u, '').replace(/\s*(Nhắn tin|Message)$/i, '').trim();
     };
-    while (Date.now() < deadline) {
+    // Sau khi thử lại tại chỗ chỉ xét chữ Muse trả lời MỚI, không đọc lại câu báo quá tải cũ (bỏ mốc giờ vì nó tự đổi).
+    let retried = 0, base = '';
+    const noTime = (t) => norm(t.replace(/\b\d{1,2}:\d{2}\b/g, ' '));
+    const fresh = (raw) => {
+      const r = clean(raw);
+      if (!base) return r;
+      const t = noTime(r);
+      let i = 0;
+      while (i < base.length && t[i] === base[i]) i++;
+      return t.slice(i).trim();
+    };
+    while (Date.now() < Math.max(deadline, waitUntil())) {
       await page.waitForTimeout(3000);
       if (!marked) {
         marked = await this.markSentMessage(prompt, marker);
@@ -406,7 +441,7 @@ class MuseSession {
         await page.locator('[data-tm-hover]').last().hover({ timeout: 5000 }).catch(() => {});
         continue; // lượt sau (3 giây nữa) thẻ <video> đã được gắn và tải xong
       }
-      if (reply && reply !== lastReply) {
+      if (reply && noTime(reply) !== noTime(lastReply)) {
         lastReply = reply;
         this.lastReply = reply;
         stable = 0;
@@ -416,8 +451,28 @@ class MuseSession {
         break;
       }
       // Muse đã trả lời xong (chữ đứng yên ~9 giây) mà là lời từ chối → báo lỗi ngay, không chờ hết giờ.
-      const r = clean(lastReply);
+      const r = fresh(lastReply);
+      const over = r ? readBusy(r) : null;
       const no = stable >= 3 && r ? readReply(r) : null;
+      if (over && over.waiting && over.resent > resent) { resent = over.resent; onResent(); } // mỗi lần Muse báo gửi lại thì được chờ thêm
+      if (over && !(no && ['limit', 'region', 'content'].includes(no.kind))) {
+        if (over.waiting || !no) continue; // Muse chưa nói là dừng hẳn
+        log(`Muse trả lời: ${r.slice(0, 1000)}`);
+        if (retried < busyRetry) {
+          retried++;
+          log(`Muse quá tải và dừng → thử lại tại chỗ (${retried}/${busyRetry})`);
+          onRetry();
+          base = noTime(clean(lastReply));
+          await this.retryHere(marker, what, async () => !!fresh((await this.videosAfterMarker(marker)).reply), log);
+          deadline = Date.now() + timeoutMs;
+          lastReply = '';
+          stable = resent = 0;
+          continue;
+        }
+        const e = new Error(`Muse đang quá tải nên chưa tạo được ${what}${retried ? `, đã thử lại tại chỗ ${retried} lần` : ''}`);
+        e.busy = true;
+        throw e;
+      }
       if (no) {
         log(`Muse trả lời: ${r.slice(0, 1000)}`);
         const e = new Error(`Muse không tạo ${what}: ${no.text}`);
@@ -426,14 +481,17 @@ class MuseSession {
     }
     if (!marked) throw new Error('Không thấy tin nhắn vừa gửi trong khung chat');
     if (lastReply) {
-      const r = clean(lastReply);
+      const r = fresh(lastReply);
       if (r) log(`Muse trả lời: ${r.slice(0, 1000)}`);
     }
     if (!found) {
       const e = new Error(`Hết thời gian chờ (${Math.round(timeoutMs / 60000)} phút) mà chưa thấy ${what}`);
       e.timeout = true;
+      e.busy = !!readBusy(fresh(lastReply)); // hết giờ vì Muse quá tải: không phải lỗi của tài khoản
       throw e;
     }
+
+    if (retried) log('Thử lại tại chỗ thành công');
 
     // Chờ blob tải xong rồi lấy dữ liệu file.
     await page.waitForTimeout(1500);
