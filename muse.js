@@ -5,6 +5,7 @@ const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
 const { readReply, readBusy, readOthers } = require('./reply');
+const { proxyOpt, gotoVia } = require('./proxy');
 
 const MUSE_URL = 'https://muse.ai/';
 const INPUT_SEL = 'textarea[placeholder]';
@@ -113,27 +114,71 @@ function parseUsage(text) {
   return u;
 }
 
+// Xếp cửa sổ thứ slot trong slots cửa sổ. Không thu hẹp dưới 1200px vì trang Muse hẹp sẽ đổi bố cục;
+// màn hình không đủ chỗ thì xếp so le, vẫn thấy dải tên của từng cửa sổ.
+async function placeWide(page, slot, slots) {
+  const scr = await page.evaluate(() => ({ x: screen.availLeft || 0, y: screen.availTop || 0, w: screen.availWidth, h: screen.availHeight }));
+  const w = Math.min(scr.w, slots > 1 ? Math.max(1200, Math.floor(scr.w / slots)) : 1440), tight = w * slots > scr.w;
+  const left = slots > 1 ? Math.round((slot * (scr.w - w)) / (slots - 1)) : Math.round((scr.w - w) / 2), top = tight ? slot * 60 : 0;
+  const cdp = await page.context().newCDPSession(page);
+  const { windowId } = await cdp.send('Browser.getWindowForTarget');
+  await cdp.send('Browser.setWindowBounds', { windowId, bounds: { left: scr.x + left, top: scr.y + top, width: w, height: scr.h - (tight ? (slots - 1) * 60 : 0) } });
+  await cdp.detach().catch(() => {});
+}
+const CONFIRM_WAIT = 5; // giây đếm ngược trước khi bấm xác nhận Đặt lại, để người dùng kịp huỷ
+const cancelled = () => Object.assign(new Error('Đã huỷ đặt lại, chưa xoá gì'), { cancelled: true });
+
 // Mỗi tài khoản giữ 1 context + 1 tab muse.ai.
+// opts.show = { who, slot, slots }: mở bằng cửa sổ thật cho người dùng xem (Đặt lại Muse). Người dùng đóng cửa sổ thì
+// this.gone = true, các lần mở sau chuyển sang chạy ngầm.
 class MuseSession {
   constructor(account, opts) {
     this.account = account;
     this.opts = opts;
     this.context = null;
     this.page = null;
+    this.win = null; // trình duyệt riêng khi opts.show
+    this.gone = false;
+  }
+
+  // Lỗi vừa gặp có phải vì người dùng đóng cửa sổ không. Lỗi có thể tới trước tin báo đóng trang nên chờ một nhịp.
+  async closedByUser() {
+    if (this.opts.show && !this.gone) await new Promise((r) => setTimeout(r, 300));
+    return this.gone;
+  }
+  // Ghi việc đang làm lên dải tên của cửa sổ.
+  async say(text) {
+    this.step = text;
+    if (this.win && this.page && !this.page.isClosed()) await this.page.evaluate((t) => { const h = document.querySelector('tm-label'); if (h) h.dataset.step = t; }, text).catch(() => {});
+  }
+  // Để cửa sổ lại cho người dùng xem lỗi, phiên này không giữ nó nữa.
+  async leaveWindow(text) {
+    if (!this.win || this.gone) return;
+    await this.keepCookies();
+    await this.say(text);
+    this.win = this.context = this.page = null;
   }
 
   // Trang chậm thì tự mở lại 1 lần. Mất đăng nhập (hiện màn hình đăng nhập) thì báo ngay.
   async open() {
     if (this.page && !this.page.isClosed()) return;
     for (let attempt = 1; ; attempt++) {
-      const b = await getBrowser(this.opts.headless);
-      const ctx = await b.newContext({ viewport: { width: 1440, height: 900 }, locale: 'vi-VN', userAgent: USER_AGENT });
+      const show = !this.gone && this.opts.show;
+      const b = show ? await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] }) : await getBrowser(this.opts.headless);
+      if (show) this.win = b;
+      const ctx = await b.newContext({ viewport: show ? null : { width: 1440, height: 900 }, locale: 'vi-VN', userAgent: USER_AGENT, ...proxyOpt(this.account.proxy) });
       this.context = ctx;
       try {
         this.used = this.account.cookie; // cookie phiên này đang dùng, xem keepCookies
         await ctx.addCookies(parseCookies(this.used));
+        if (show) await labelWindow(ctx, show.who, 'view');
         const page = (this.page = await ctx.newPage());
-        await page.goto(MUSE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+        if (show) {
+          page.once('close', () => { if (this.win === b) { this.gone = true; this.win = null; } b.close().catch(() => {}); }); // this.win !== b: tool tự đóng, hoặc đã để lại cho người dùng xem
+          await placeWide(page, show.slot, show.slots).catch(() => {});
+        }
+        await gotoVia(page, MUSE_URL, this.account.proxy);
+        if (show && this.step) await this.say(this.step);
         await this.waitChat(page);
         // Ô chat hiện trước khi Muse kết nối xong; gửi sớm sẽ bị nuốt mất.
         await page.getByText(/Đã kết nối|Connected/).first().waitFor({ state: 'visible', timeout: 40000 }).catch(() => {});
@@ -142,6 +187,12 @@ class MuseSession {
         return;
       } catch (e) {
         const mine = this.context === ctx; // khác = nơi khác đã đóng phiên này (dừng, bỏ qua, tắt tool) → không mở lại
+        if (show) {
+          const byUser = await this.closedByUser();
+          if (this.win === b) this.win = null;
+          await b.close().catch(() => {});
+          if (byUser) throw cancelled();
+        }
         await ctx.close().catch(() => {});
         if (mine) { this.context = null; this.page = null; }
         if (!mine || attempt >= 2 || /cookie/i.test(e.message)) throw e;
@@ -325,13 +376,20 @@ class MuseSession {
   async waitReady(ms, alive) {
     const end = Date.now() + ms;
     while (Date.now() < end && alive()) {
-      await this.close();
       try {
-        await this.open();
+        if (this.win && !this.gone) { // người dùng đang xem: tải lại ngay trong cửa sổ đó
+          await this.keepCookies();
+          await this.page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 });
+          await this.waitChat(this.page);
+        } else {
+          await this.close();
+          await this.open();
+        }
         const page = this.page, on = page.getByText(/^(Đã kết nối|Connected)$/).first(), box = page.locator(INPUT_SEL).first();
         for (let steady = 0, i = 0; i < 60 && Date.now() < end && alive(); i++) {
           steady = (await on.isVisible()) && (await box.isVisible()) && (await box.isEnabled({ timeout: 1000 })) ? steady + 1 : 0;
           if (steady >= 10) { await this.dismissDialogs(); return true; }
+          if (i % 3 === 0) await this.say(this.step);
           await page.waitForTimeout(1000);
         }
       } catch (e) {
@@ -344,17 +402,30 @@ class MuseSession {
 
   // Đặt lại Muse: xoá VĨNH VIỄN lịch sử chat, file, nhiệm vụ của tài khoản trên Muse. Cookie vẫn dùng được.
   // Lỗi có e.done = true: Muse đã nhận đặt lại nhưng chưa dùng được.
-  async reset(log = () => {}, { alive = () => true, onDone = () => {} } = {}) {
+  // Đang cho xem: đóng cửa sổ trước khi bấm xác nhận là huỷ (e.cancelled); đóng sau đó thì tool kiểm tra tiếp ở chế độ ngầm.
+  async reset(tell = () => {}, { alive = () => true, onDone = () => {} } = {}) {
+    const log = (m) => { tell(m); return this.say(m); };
+    const stopped = () => { if (this.gone) throw cancelled(); if (!alive()) throw new Error('Tool đang tắt, chưa đặt lại'); };
     log('Mở hộp thoại Đặt lại Muse…');
     // Chưa bấm xác nhận thì chưa có gì bị xoá nên mở lại từ đầu được; đã bấm rồi thì không bao giờ bấm lại lần hai.
     let btn;
     try { btn = await this.openReset(); } catch (e) {
+      if (await this.closedByUser()) throw cancelled();
       if (/cookie/i.test(e.message) || !alive()) throw e;
       log('Muse phản hồi chậm, mở lại trang và thử lần nữa…');
       await this.close();
-      btn = await this.openReset();
+      try { btn = await this.openReset(); } catch (e2) { throw (await this.closedByUser()) ? cancelled() : e2; }
     }
     const before = (await this.chatText()).slice(-5);
+    if (this.opts.show) {
+      for (let i = CONFIRM_WAIT; i > 0; i--) {
+        stopped();
+        await log(`Bấm xác nhận sau ${i} giây. Đóng cửa sổ này để huỷ`);
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      stopped();
+      if (!(await btn.isEnabled({ timeout: 2000 }).catch(() => false))) { stopped(); throw new Error('Hộp xác nhận đã bị đóng, chưa xoá gì'); }
+    }
     log('Đang đặt lại, chờ Muse xác nhận…');
     const swapped = this.page.waitForResponse((r) => /\/api\/hatch\/replace-vm/.test(r.url()), { timeout: 90000 }).catch(() => null);
     const clicked = await btn.click({ timeout: 10000 }).then(() => true, () => false);
@@ -367,8 +438,14 @@ class MuseSession {
     if (!r) {
       if (!ready) throw new Error('Đã bấm Đặt lại nhưng không thấy Muse xác nhận, và Muse chưa kết nối lại. Bấm Mở muse.ai để xem');
       if (!before.length) throw new Error('Không rõ đã đặt lại hay chưa: Muse không xác nhận và khung chat vốn đã trống. Bấm Mở muse.ai để xem');
-      const now = await this.chatText();
-      if (before.some((x) => now.includes(x))) throw new Error('Chưa đặt lại được: đã bấm xác nhận nhưng lịch sử chat vẫn còn');
+      const still = async () => { const now = await this.chatText(); return before.some((x) => now.includes(x)); };
+      let kept = await still();
+      if (kept && alive()) { // Muse có thể còn đang xoá: chờ rồi tải lại xem lần nữa mới kết luận
+        log('Lịch sử chat vẫn còn, chờ 15 giây rồi kiểm tra lại…');
+        await new Promise((ok) => setTimeout(ok, 15000));
+        kept = !(await this.waitReady(60000, alive)) || (await still());
+      }
+      if (kept) throw new Error('Chưa đặt lại được: đã bấm xác nhận nhưng lịch sử chat vẫn còn');
       onDone();
     }
     if (!ready) throw Object.assign(new Error(`Đã đặt lại nhưng sau ${Math.round(RESET_WAIT / 60000)} phút Muse vẫn chưa sẵn sàng`), { done: true });
@@ -376,10 +453,12 @@ class MuseSession {
 
   async close() {
     await this.keepCookies();
-    const ctx = this.context;
+    const ctx = this.context, win = this.win;
     this.context = null;
     this.page = null;
+    this.win = null;
     if (ctx) await ctx.close().catch(() => {});
+    if (win) await win.close().catch(() => {});
   }
 
   // Đánh dấu bong bóng tin nhắn chứa prompt vừa gửi (cái cuối cùng trong trang).
@@ -618,18 +697,20 @@ async function labelWindow(ctx, who, kind) {
   const text = `${who.no ? '#' + who.no + ' · ' : ''}${who.name}`;
   await ctx.addInitScript(({ text, color }) => {
     if (window.top !== window) return;
+    let bar = null, host = null;
     const put = () => {
       if (document.documentElement && !document.querySelector('tm-label')) {
-        const host = document.createElement('tm-label'), bar = document.createElement('div');
-        bar.textContent = text;
+        host = document.createElement('tm-label');
+        bar = document.createElement('div');
         bar.style.cssText = `position:fixed;top:0;left:0;right:0;z-index:2147483647;padding:5px 10px;background:${color};color:#fff;font:600 14px system-ui,sans-serif;text-align:center;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.94`;
         host.attachShadow({ mode: 'closed' }).append(bar);
         document.documentElement.append(host);
       }
+      if (bar) { const t = text + (host.dataset.step ? ' · ' + host.dataset.step : ''); if (bar.textContent !== t) bar.textContent = t; }
       if (!document.title.startsWith(text)) document.title = text + (document.title ? ' - ' + document.title : '');
     };
     document.addEventListener('DOMContentLoaded', put);
-    setInterval(put, 500);
+    setInterval(put, 200);
   }, { text, color: WIN_COLORS[((who.no || 1) - 1) % WIN_COLORS.length] });
   const key = String(++winNo), b = ctx.browser();
   const w = { key, id: who.id || null, no: who.no || null, name: who.name, kind, page: null };
@@ -653,14 +734,33 @@ async function showWindow(key) {
 }
 
 // Trình duyệt có vào được muse.ai không (dùng đúng đường mạng/proxy của Chromium). Trang lỗi 5xx = Muse đang trục trặc.
-async function museReachable(headless = true) {
+// proxy = dò qua proxy của tài khoản, để trống = mạng máy.
+async function museReachable(headless = true, proxy = '') {
   let ctx = null;
   try {
-    ctx = await (await getBrowser(headless)).newContext({ userAgent: USER_AGENT });
+    ctx = await (await getBrowser(headless)).newContext({ userAgent: USER_AGENT, ...proxyOpt(proxy) });
     const r = await (await ctx.newPage()).goto(MUSE_URL, { waitUntil: 'commit', timeout: 20000 });
-    return !!r && r.status() < 500;
+    return !!r && r.status() < 500 && r.status() !== 407; // 407: proxy từ chối mật khẩu
   } catch {
     return false;
+  } finally {
+    if (ctx) await ctx.close().catch(() => {});
+  }
+}
+
+// Nước của IP đi ra (IP mà Muse nhìn thấy), dò qua đúng proxy đó. proxy để trống = mạng máy.
+// Trang này của Cloudflare chỉ trả về IP và mã nước, tool không gửi gì kèm theo. Không dò được thì trả về null.
+const GEO_URL = 'https://www.cloudflare.com/cdn-cgi/trace';
+async function lookupGeo(headless = true, proxy = '') {
+  let ctx = null;
+  try {
+    ctx = await (await getBrowser(headless)).newContext({ userAgent: USER_AGENT, ...proxyOpt(proxy) });
+    const r = await (await ctx.newPage()).goto(GEO_URL, { waitUntil: 'domcontentloaded', timeout: 20000 });
+    const t = r && r.ok() ? await r.text() : '', get = (k) => (new RegExp(`^${k}=(.+)$`, 'm').exec(t) || [])[1];
+    const cc = get('loc'), ip = get('ip');
+    return cc && /^[A-Z]{2}$/.test(cc) && cc !== 'XX' ? { cc, ip: (ip || '').trim() } : null;
+  } catch {
+    return null;
   } finally {
     if (ctx) await ctx.close().catch(() => {});
   }
@@ -673,7 +773,7 @@ async function shutdown() {
 
 // Mở cửa sổ Chromium thật để người dùng tự đăng nhập muse.ai; đăng nhập xong thì trả về cookie (JSON).
 // Mật khẩu gõ thẳng vào trang muse.ai, tool không đọc. Đóng cửa sổ = huỷ.
-async function loginInteractive({ timeoutMs = 10 * 60000, who } = {}) {
+async function loginInteractive({ timeoutMs = 10 * 60000, who, proxy } = {}) {
   const b = await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] });
   try {
     const ctx = await b.newContext({
@@ -681,10 +781,11 @@ async function loginInteractive({ timeoutMs = 10 * 60000, who } = {}) {
       locale: 'vi-VN',
       userAgent:
         USER_AGENT,
+      ...proxyOpt(proxy),
     });
     await labelWindow(ctx, who, 'login');
     const page = await ctx.newPage();
-    await page.goto(MUSE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await gotoVia(page, MUSE_URL, proxy);
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
       if (!b.isConnected() || ctx.pages().length === 0) throw new Error('Đã đóng cửa sổ đăng nhập');
@@ -706,11 +807,11 @@ async function loginInteractive({ timeoutMs = 10 * 60000, who } = {}) {
 
 // Mở cửa sổ Chromium thật đã nạp sẵn cookie của tài khoản để người dùng tự dùng muse.ai.
 // Trả về cookie mới nhất (JSON) khi người dùng đóng cửa sổ, hoặc null nếu không lấy được.
-async function openAccountBrowser(cookieRaw, who) {
+async function openAccountBrowser(cookieRaw, who, proxy) {
   const b = await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] });
   let last = null;
   try {
-    const ctx = await b.newContext({ viewport: null, locale: 'vi-VN', userAgent: USER_AGENT });
+    const ctx = await b.newContext({ viewport: null, locale: 'vi-VN', userAgent: USER_AGENT, ...proxyOpt(proxy) });
     await ctx.addCookies(parseCookies(cookieRaw));
     await labelWindow(ctx, who, 'view');
     const page = await ctx.newPage();
@@ -730,4 +831,4 @@ async function openAccountBrowser(cookieRaw, who) {
   return last && JSON.stringify(last.map((c) => ({ ...c, expirationDate: c.expires > 0 ? c.expires : undefined })));
 }
 
-module.exports = { MuseSession, museReachable, pagePing, labelWindow, listWindows, showWindow, parseCookies, parseUsage, shutdown, loginInteractive, openAccountBrowser, MUSE_URL, INPUT_SEL, USER_AGENT };
+module.exports = { MuseSession, museReachable, lookupGeo, pagePing, labelWindow, listWindows, showWindow, parseCookies, parseUsage, shutdown, loginInteractive, openAccountBrowser, MUSE_URL, INPUT_SEL, USER_AGENT };

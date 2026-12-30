@@ -9,8 +9,10 @@ const IS_WIN = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
 const { readReply, readBusy } = require('./reply');
 const { resetTime } = require('./quota');
+const { parseProxy, proxyName, proxyMsg } = require('./proxy');
+const { createPool } = require('./pool');
 const { writeSafe, backupDaily, loadAccounts } = require('./store');
-const { MuseSession, museReachable, pagePing, listWindows, showWindow, parseCookies, shutdown, loginInteractive, openAccountBrowser } = require('./muse');
+const { MuseSession, museReachable, lookupGeo, pagePing, listWindows, showWindow, parseCookies, shutdown, loginInteractive, openAccountBrowser } = require('./muse');
 
 const PORT = process.env.PORT || 3456;
 const ROOT = __dirname;
@@ -96,7 +98,7 @@ function clearStrikes(acc) {
   if (acc.block && acc.block.reason === 'error') delete acc.block;
   for (const j of jobs) if (j.status === 'queued' && j.tried) j.tried = j.tried.filter((id) => id !== acc.id);
 }
-const isGood = (a) => (!a.block || ['quota', 'busy'].includes(a.block.reason)) && Date.now() - (a.lastOkAt || 0) < GOOD_WINDOW;
+const isGood = (a) => (!a.block || ['quota', 'busy', 'proxy'].includes(a.block.reason)) && Date.now() - (a.lastOkAt || 0) < GOOD_WINDOW;
 // Đã kết luận lỗi do prompt: bỏ lần lỗi mà mục này gây ra cho các tài khoản, mở lại tài khoản bị khoá vì nó.
 function forgiveJob(job) {
   for (const a of accounts) {
@@ -124,6 +126,43 @@ const lateUntil = (acc) => { const t = Math.max(0, ...owed(acc).map((x) => (x.of
 function noteLate(acc, job) {
   if (!job.sentAt) return false;
   acc.late = [...owed(acc).filter((x) => x.id !== job.id), { id: job.id, prompt: job.prompt.slice(0, 160), at: job.sentAt, off: Date.now() }].slice(-10);
+  return true;
+}
+// ---- Proxy riêng của tài khoản ----
+// Proxy chết: chỉ tài khoản đó nghỉ, không tính lỗi, không bao giờ tự chuyển về mạng máy. Cứ 10 phút dò lại, vào được thì tự chạy tiếp.
+const PROXY_REST = +process.env.TM_PROXY_REST || 10 * 60 * 1000;
+let proxyNoteAt = 0;
+function restProxy(acc, e) {
+  if (acc.block) return;
+  acc.block = { reason: 'proxy', at: Date.now(), until: Date.now() + PROXY_REST, msg: e && e.proxy ? e.message : proxyMsg(acc.proxy) };
+  acc.status = 'limited';
+  acc.lastError = acc.block.msg;
+  pool.mark(acc.proxy, false);
+  if (settings.notify && Date.now() - proxyNoteAt > 60000) systemNotify('NextTool - Muse AI', `Lỗi proxy ở ${acc.name}`, 'Tài khoản tạm nghỉ, tool tự dò lại sau 10 phút'); // nhiều proxy cùng chết thì chỉ báo 1 lần
+  proxyNoteAt = Date.now();
+}
+// Bỏ khoá nhưng vẫn giữ giờ nghỉ chờ video tới trễ, nếu còn.
+function unblockKeepLate(acc) {
+  const once = acc.autoResetAt;
+  unblock(acc, true);
+  if (once) acc.autoResetAt = once; // chưa chứng tỏ đã chạy tốt: không để tự đặt lại Muse lần hai
+  const t = lateUntil(acc);
+  if (t) { acc.block = { reason: 'busy', busyLate: true, at: Date.now(), until: t }; acc.status = 'limited'; }
+}
+// Đổi proxy (chuỗi rỗng = dùng mạng máy). Sai định dạng thì báo lỗi. Trả về false nếu tài khoản đang bận nên chưa đổi.
+// check = false khi nơi gọi sắp đăng nhập hoặc tự kiểm tra tài khoản.
+function setProxy(acc, raw, check = true) {
+  const next = pool.resolve(raw, acc);
+  if (next === (acc.proxy || '')) { delete acc.nextProxy; return true; }
+  if (busy.has(acc.id) || resetting.has(acc.id)) return false;
+  const old = geoOf(acc);
+  acc.geo = old ? { was: old.cc || old.was } : undefined; // nhớ nước cũ để báo khi đổi sang nước khác
+  acc.proxy = next;
+  delete acc.nextProxy;
+  findGeo(acc);
+  dropSession(acc).catch(() => {});
+  if (acc.block && ['proxy', 'region'].includes(acc.block.reason)) unblockKeepLate(acc); // đi đường mạng khác: cho thử lại
+  if (check && acc.enabled && acc.cookie) queueCheck([acc].filter((a) => a.status !== 'invalid' && !a.block));
   return true;
 }
 // Mất đăng nhập hoặc lỗi lạ: báo ngay cho người dùng kiểm tra (dải cảnh báo trong tool + thông báo hệ thống), không đợi đủ 3 lần.
@@ -177,7 +216,7 @@ const backupNow = () => { try { if (accounts.length) backupDaily(ACC_FILE, BACKU
 if (!loadedAcc.note) backupNow(); // file vừa hỏng thì chờ ghi lại bản lành rồi mới sao lưu
 setInterval(backupNow, 60 * 60 * 1000);
 let jobs = load(JOB_FILE, []);
-let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0, paused: false, maxThreads: 0, loginParallel: 3, usageLimit: 60, usageAuto: false, busyRestMin: 10, busyWaitMin: 10, busyRetry: 1 }, load(SET_FILE, {}));
+let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0, paused: false, maxThreads: 0, loginParallel: 3, usageLimit: 60, usageAuto: false, busyRestMin: 10, busyWaitMin: 10, busyRetry: 1, proxyMax: 5 }, load(SET_FILE, {}));
 const HIST_FILE = path.join(DATA, 'history.json');
 let history = Object.assign({ video: [], image: [] }, load(HIST_FILE, {}));
 // Job đang chạy dở khi tắt tool → đưa về hàng chờ.
@@ -263,8 +302,8 @@ const saveProj = () => save(PROJ_FILE, projects);
 saveProj();
 writeSafe(JOB_FILE, JSON.stringify(jobs));
 
-const saveAcc = () => save(ACC_FILE, accounts);
-if (loadedAcc.note) saveAcc();
+const saveAcc = () => { save(ACC_FILE, accounts); pool.sync(); };
+if (loadedAcc.note) save(ACC_FILE, accounts); // chưa dùng saveAcc được: kho proxy tạo ở phía dưới
 
 // Mỗi video/ảnh tốn bao nhiêu % hạn mức tuần, đo từ các lượt đã chạy. Khoá: "video:5", "video:10", "image:".
 const COST_FILE = path.join(DATA, 'costs.json');
@@ -381,11 +420,11 @@ const busy = new Set(); // accountId đang chạy job hoặc đang kiểm tra
 
 const publicAcc = (a) => ({
   id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, checkpoint: a.checkpoint || null, status: a.status, was: a.was || null, lastError: a.lastError,
-  resetting: resetting.get(a.id) || null, resetMsg: resetMsg.get(a.id) || null, resetErr: a.resetErr || null, resetDue: a.resetDue || null, resetAt: a.resetAt || null,
+  resetting: resetting.get(a.id) || null, resetMsg: resetMsg.get(a.id) || null, resetErr: a.resetErr || null, resetCancelled: Date.now() - (resetCancelled.get(a.id) || 0) < 60000, resetDue: a.resetDue || null, resetAt: a.resetAt || null,
   warn: a.warn || null, strikes: a.strikes || 0, done: a.done || 0, busy: busy.has(a.id), usage: a.usage || null,
   block: a.block ? { ...a.block, until: blockUntil(a.block), week: isWeekLimit(a.block), late: !!a.block.since && Date.now() - a.block.since > RESET_LATE } : null, resetSeenAt: a.resetSeenAt || null, nextReset: Number.isFinite(nextReset(a)) ? nextReset(a) : null, resetOn: resetTime(a.usage), over: !!a.quotaSkip, weekVideos: weekVideos(a).length, lastOkAt: a.lastOkAt || null,
   running: jobs.find((j) => j.status === 'running' && j.accountId === a.id)?.id || null, wait: jobs.find((j) => j.status === 'running' && j.accountId === a.id)?.wait || null,
-  email: a.email || '', hasPass: !!a.password, hasOtp: !!a.otpUrl, loginMsg: a.loginMsg || null,
+  proxy: proxyName(a.proxy), proxyId: pool.idOf(a), nextProxy: proxyName(a.nextProxy), geo: publicGeo(a), hasCookie: !!a.cookie, email: a.email || '', hasPass: !!a.password, hasOtp: !!a.otpUrl, loginMsg: a.loginMsg || null,
 });
 
 function buildPrompt(j) {
@@ -418,6 +457,8 @@ async function readUsage(acc, soft) {
   try {
     acc.usage = await s.readUsage();
     if (acc.warn && acc.warn.login) delete acc.warn; // vào lại được Muse
+    if (acc.proxy) pool.mark(acc.proxy, true);
+    if (acc.block && acc.block.reason === 'proxy') unblockKeepLate(acc); // proxy chạy lại
     applyQuota(acc);
     if (acc.block) { acc.status = 'limited'; return; } // đang tự tắt: giữ nguyên lý do
     acc.status = acc.usage.exhausted ? 'exhausted' : 'ok';
@@ -425,7 +466,7 @@ async function readUsage(acc, soft) {
   } catch (e) {
     if (/cookie/i.test(e.message)) {
       await dropSession(acc);
-      if (!soft && (await isOnline())) { acc.status = 'invalid'; warnAcc(acc, e.message); } // mất mạng thì chưa kết luận cookie lỗi
+      if (!soft && !(await netFault(acc))) { acc.status = 'invalid'; warnAcc(acc, e.message); } // mất mạng thì chưa kết luận cookie lỗi
       acc.lastError = e.message;
     }
     else acc.lastError = 'Không đọc được hạn mức: ' + e.message;
@@ -440,9 +481,14 @@ const RESET_PARALLEL = 3;
 const resetQueue = [];
 const resetting = new Map(); // accountId -> 'wait' | 'run'. Có mặt ở đây thì không nhận mục mới.
 const resetMsg = new Map();
-function queueReset(list) {
+const resetShow = new Set(); // id người dùng tự bấm đặt lại: mở cửa sổ cho xem. Tool tự đặt lại thì chạy ngầm
+const resetSlots = new Map(); // id -> vị trí cửa sổ trên màn hình
+const resetCancelled = new Map(); // id -> lúc người dùng huỷ, để báo trên dòng tài khoản 1 phút
+function queueReset(list, show) {
+  if (show) list.forEach((a) => { if (resetting.get(a.id) !== 'run') resetShow.add(a.id); });
   const add = list.filter((a) => !a.checkpoint && !resetting.has(a.id) && a.status !== 'invalid' && a.status !== 'login' && a.cookie);
   add.forEach((a) => { resetting.set(a.id, 'wait'); resetQueue.push(a); });
+  for (const id of resetShow) if (!resetting.has(id)) resetShow.delete(id);
   pumpReset();
   return add.length;
 }
@@ -452,6 +498,7 @@ function cancelResets(ids) {
   for (let i = resetQueue.length - 1; i >= 0; i--) {
     if (ids && !ids.includes(resetQueue[i].id)) continue;
     resetting.delete(resetQueue[i].id);
+    resetShow.delete(resetQueue[i].id);
     resetQueue.splice(i, 1);
     n++;
   }
@@ -462,7 +509,7 @@ function pumpReset() {
   for (let i = 0; i < resetQueue.length && !stopping; ) {
     if ([...resetting.values()].filter((v) => v === 'run').length >= RESET_PARALLEL) return;
     const acc = resetQueue[i];
-    if (!accounts.includes(acc)) { resetQueue.splice(i, 1); resetting.delete(acc.id); continue; }
+    if (!accounts.includes(acc)) { resetQueue.splice(i, 1); resetting.delete(acc.id); resetShow.delete(acc.id); continue; }
     if (busy.has(acc.id)) { i++; continue; } // đang kiểm tra / đang chạy: chờ xong rồi mới đặt lại
     resetQueue.splice(i, 1);
     runReset(acc);
@@ -473,6 +520,15 @@ async function runReset(acc) {
   busy.add(acc.id);
   resetting.set(acc.id, 'run');
   delete acc.resetDue;
+  delete acc.resetErr;
+  resetCancelled.delete(acc.id);
+  let show = null, s = null;
+  if (resetShow.has(acc.id)) {
+    let slot = 0;
+    while ([...resetSlots.values()].includes(slot)) slot++;
+    resetSlots.set(acc.id, slot);
+    show = { who: who(acc), slot, slots: Math.max(slot + 1, Math.min(RESET_PARALLEL, resetShow.size)) };
+  }
   // Muse vừa nhận đặt lại: ghi ngay, kể cả sau đó chờ Muse lên lại bị lỗi hay tool bị tắt.
   const onDone = () => {
     acc.resetAt = Date.now();
@@ -488,18 +544,28 @@ async function runReset(acc) {
   // Nghỉ một lúc cho Muse ổn định rồi mới nhận prompt.
   const rest = (min) => { if (!acc.block) { acc.block = { reason: 'busy', afterReset: true, at: Date.now(), until: Date.now() + min * 60000 }; acc.status = 'limited'; } };
   try {
-    await getSession(acc).reset((m) => resetMsg.set(acc.id, m), { alive: () => !stopping, onDone });
+    if (show) await dropSession(acc); // mở lại bằng cửa sổ thật
+    s = getSession(acc);
+    if (show) s.opts.show = show;
+    await s.reset((m) => resetMsg.set(acc.id, m), { alive: () => !stopping, onDone });
     await readUsage(acc, true).catch(() => {});
     rest(1);
+    if (show && s.win && !stopping) { await s.say('Đã đặt lại xong, cửa sổ tự đóng sau 5 giây'); await new Promise((r) => setTimeout(r, 5000)); }
   } catch (e) {
+    if (e.cancelled) resetCancelled.set(acc.id, Date.now());
     if (e.done) rest(settings.busyRestMin);
-    if (!stopping) {
-      acc.resetErr = e.message.split('\n')[0].slice(0, 300);
-      if (/cookie/i.test(e.message) && (await isOnline())) { acc.status = 'invalid'; acc.lastError = e.message; }
+    if (!stopping && !e.cancelled) {
+      const nf = await netFault(acc, e);
+      acc.resetErr = nf === 'proxy' ? proxyMsg(acc.proxy) : e.message.split('\n')[0].slice(0, 300);
+      if (s) await s.leaveWindow(`Lỗi: ${acc.resetErr}. Xem xong thì đóng cửa sổ này`);
+      if (nf === 'proxy') restProxy(acc, e);
+      if (/cookie/i.test(e.message) && !nf) { acc.status = 'invalid'; acc.lastError = e.message; }
     }
   } finally {
     await dropSession(acc);
     resetting.delete(acc.id);
+    resetShow.delete(acc.id);
+    resetSlots.delete(acc.id);
     resetMsg.delete(acc.id);
     busy.delete(acc.id);
     saveAcc();
@@ -519,12 +585,70 @@ function pumpDue() {
 const canAutoReset = (acc) => !acc.autoResetAt || (acc.lastOkAt || 0) > acc.autoResetAt;
 
 // ---- Tạm dừng hàng chờ khi mất mạng hoặc sắp đầy ổ ----
-let probing = null, probeOk = { at: 0, ok: true };
-// Nhiều tài khoản cùng lỗi một lúc thì chỉ dò mạng 1 lần.
-function isOnline() {
-  if (Date.now() - probeOk.at < 5000) return Promise.resolve(probeOk.ok);
-  if (!probing) probing = museReachable(settings.headless).then((ok) => { probeOk = { at: Date.now(), ok }; probing = null; return ok; });
-  return probing;
+const probes = new Map(); // proxy ('' = mạng máy) -> { at, p }. at = lúc dò xong, 0 = đang dò
+// Vào được muse.ai qua đường này không. Nhiều tài khoản cùng lỗi một lúc thì chỉ dò 1 lần.
+function reach(proxy = '') {
+  const c = probes.get(proxy);
+  if (c && (!c.at || Date.now() - c.at < 5000)) return c.p;
+  const n = { at: 0, p: museReachable(settings.headless, proxy).then((ok) => { n.at = Date.now(); if (ok && proxy) pool.mark(proxy, true); return ok; }) };
+  probes.set(proxy, n);
+  return n.p;
+}
+const reachAgain = () => { for (const [k, c] of probes) if (c.at) probes.delete(k); }; // bỏ kết quả cũ, dò lại từ đầu
+// Còn đường nào vào được muse.ai không: mạng máy, hoặc proxy của vài tài khoản (có máy chỉ vào được qua proxy).
+async function isOnline() {
+  if (await reach()) return true;
+  const list = [...new Set(accounts.filter((a) => a.proxy && a.enabled && !a.checkpoint && !(a.block && a.block.reason === 'proxy')).map((a) => a.proxy))].slice(0, 5);
+  return (await Promise.all(list.map(reach))).includes(true);
+}
+// ---- Quốc gia của proxy ----
+// acc.geo = { cc, ip, at, was?, movedAt? }. Tài khoản không có proxy thì dùng chung homeGeo (mạng máy).
+const GEO_TTL = 6 * 60 * 60 * 1000;
+const GEO_WARN = 3 * 24 * 60 * 60 * 1000; // đổi nước thì cảnh báo trong 3 ngày
+let homeGeo = null;
+const geoRuns = new Map(); // proxy ('' = mạng máy) -> { at, p }: nhiều tài khoản chung proxy chỉ dò 1 lần
+let geoLine = Promise.resolve(); // dò lần lượt từng proxy cho nhẹ máy
+const geoOf = (a) => (!a.proxy ? homeGeo : a.geo && a.geo.cc ? a.geo : pool.find(a.proxy)?.geo || a.geo) || null; // tài khoản chưa dò thì lấy nước đã dò của kho
+function findGeo(acc) {
+  const proxy = acc.proxy || '';
+  let run = geoRuns.get(proxy);
+  if (!run || Date.now() - run.at > 60000) {
+    run = { at: Date.now(), p: geoLine.then(() => (stopping ? null : lookupGeo(settings.headless, proxy))) };
+    geoLine = run.p.catch(() => {});
+    geoRuns.set(proxy, run);
+  }
+  return run.p.then((g) => {
+    if (!g) geoRuns.delete(proxy); // lần sau dò lại ngay
+    if (!g || (acc.proxy || '') !== proxy) return; // không dò được, hoặc proxy vừa bị đổi: giữ nguyên
+    const old = proxy ? acc.geo : homeGeo, was = acc.geo && (acc.geo.cc || acc.geo.was);
+    if (!proxy) homeGeo = { ...g, at: Date.now() };
+    const moved = was && was !== g.cc;
+    if (proxy) acc.geo = { ...g, at: Date.now(), ...(moved ? { was, movedAt: Date.now() } : old && old.movedAt ? { was: old.was, movedAt: old.movedAt } : {}) };
+    else acc.geo = moved ? { was, movedAt: Date.now() } : acc.geo && acc.geo.movedAt ? acc.geo : undefined;
+    saveAcc();
+  }).catch(() => {});
+}
+function publicGeo(a) {
+  const g = geoOf(a), m = a.geo;
+  return g && g.cc ? { cc: g.cc, ip: g.ip, at: g.at, was: m && m.movedAt && Date.now() - m.movedAt < GEO_WARN ? m.was : null } : null;
+}
+// ---- Kho proxy ---- (pool.js)
+const PROXY_FILE = path.join(DATA, 'proxies.json');
+const poolItems = load(PROXY_FILE, []);
+const pool = createPool({ items: poolItems, save: () => save(PROXY_FILE, poolItems), getAccounts: () => accounts, getMax: () => settings.proxyMax || 5, setProxy, saveAcc, tick: () => tick(), reach, isOnline, findGeo, stopping: () => stopping });
+pool.sync(); // proxy đang gắn trên tài khoản mà chưa có trong kho
+// Mở tool: dò nước của mạng máy và các proxy chưa biết nước.
+setTimeout(() => {
+  findGeo({}); // mạng máy
+  accounts.filter((a) => a.proxy && a.enabled && !(a.geo && a.geo.cc)).forEach(findGeo);
+}, 3000);
+
+// Vì sao tài khoản không vào được Muse: 'proxy' (chỉ proxy của nó chết), 'net' (mất mạng), null (đường mạng vẫn tốt).
+// e = lỗi vừa gặp: đã rõ là do proxy (e.proxy) thì không dò lại proxy, tránh proxy chập chờn bị tính thành lỗi lạ.
+async function netFault(acc, e) {
+  if (acc.proxy && e && e.proxy) return (await isOnline()) ? 'proxy' : 'net';
+  if (await reach(acc.proxy || '')) return null;
+  return acc.proxy && (await isOnline()) ? 'proxy' : 'net';
 }
 // Mất mạng hoặc ổ đĩa có vấn đề: tạm dừng hàng chờ, chỉ chạy lại khi người dùng bấm Chạy tiếp (lúc đó kiểm tra lại, còn lỗi thì dừng tiếp).
 function holdQueue(reason) {
@@ -552,7 +676,7 @@ async function watchNet() {
   const got = await Promise.all([...working].slice(0, 3).map((id) => pagePing(sessions.get(id))));
   if (got.includes(true) || !got.includes(false)) { netBad = 0; return; }
   if (++netBad < 2) return;
-  probeOk.at = 0;
+  reachAgain();
   if (await isOnline()) { netBad = 0; return; } // trang của tài khoản trục trặc, không phải mất mạng
   if (!settings.paused) holdQueue(OFFLINE_MSG);
 }
@@ -561,7 +685,7 @@ async function resumeQueue() {
   let bad = null;
   if (settings.pauseReason) { // tool tự dừng: chỉ chạy lại khi lỗi đó đã hết
     bad = diskFault(true);
-    if (!bad) { probeOk.at = 0; if (!(await isOnline())) bad = OFFLINE_MSG; }
+    if (!bad) { reachAgain(); if (!(await isOnline())) bad = OFFLINE_MSG; }
   }
   settings.paused = !!bad;
   if (bad) settings.pauseReason = bad; else delete settings.pauseReason;
@@ -577,6 +701,8 @@ async function checkAccount(acc, auto) {
   acc.was = prev;
   acc.status = 'checking';
   const asked = askLogin.delete(acc.id); // người dùng bấm Kiểm tra: mất đăng nhập thì đăng nhập lại luôn
+  const seenGeo = geoOf(acc);
+  if (asked || !seenGeo || !seenGeo.cc || Date.now() - seenGeo.at > GEO_TTL) findGeo(acc);
   try {
     await readUsage(acc, auto);
     if (asked && acc.block && acc.block.cookie) { // vào được Muse nên không còn là lỗi đăng nhập
@@ -584,7 +710,14 @@ async function checkAccount(acc, auto) {
       applyQuota(acc);
       if (acc.block) acc.status = 'limited';
     }
-  } catch { if (acc.status === 'checking') acc.status = prev === 'checking' ? 'new' : prev; }
+  } catch (e) {
+    if (acc.status === 'checking') acc.status = prev === 'checking' ? 'new' : prev;
+    if (acc.proxy && acc.status !== 'invalid' && !/cookie/i.test(e.message) && (await netFault(acc, e)) === 'proxy') {
+      if (acc.block && acc.block.reason === 'proxy') acc.block.until = Date.now() + PROXY_REST;
+      restProxy(acc, e);
+      acc.lastError = e.proxy ? e.message : proxyMsg(acc.proxy);
+    }
+  }
   finally { await dropSession(acc); busy.delete(acc.id); saveAcc(); tick(); } // kiểm tra xong thì đóng trang cho nhẹ máy
   if (asked && acc.status === 'invalid' && accounts.includes(acc) && loginCtl && loginCtl.canLogin(acc)) loginCtl.startLogin([acc]);
 }
@@ -724,6 +857,7 @@ async function runJob(acc, job) {
     } else {
       // Không ra video: xem có phải do hết hạn mức không.
       if (e.timeout) await readUsage(acc, true).catch(() => {});
+      const nf = isDiskFault(e.message) || isJobFault(e.message) || replyKind(e.message) ? null : await netFault(acc, e);
       if (acc.status === 'exhausted' || acc.block) {
         log(`Tài khoản "${acc.name}" đã chạm hạn mức tuần → chuyển sang tài khoản khác`);
         requeue = true;
@@ -732,7 +866,13 @@ async function runJob(acc, job) {
         log('Không ghi được file → tạm dừng hàng chờ, mục này quay lại hàng chờ');
         holdQueue(`Không ghi được file vào ổ đĩa (${(/\bE[A-Z]+\b/.exec(e.message) || [''])[0]}). Kiểm tra ổ đĩa rồi bấm Chạy tiếp`);
         await dropSession(acc);
-      } else if (!isJobFault(e.message) && !replyKind(e.message) && !(await isOnline())) {
+      } else if (nf === 'proxy') {
+        requeue = true; // chỉ proxy của tài khoản này chết: không tính lỗi, hàng chờ vẫn chạy
+        log(`${proxyMsg(acc.proxy)} → prompt chuyển cho tài khoản khác, "${acc.name}" tạm nghỉ`);
+        noteLate(acc, job);
+        restProxy(acc, e);
+        await dropSession(acc);
+      } else if (nf === 'net') {
         requeue = true; // mất mạng / Muse trục trặc: không phải lỗi của tài khoản hay prompt
         log('Không vào được muse.ai → tạm dừng hàng chờ, không tính lỗi');
         holdQueue(OFFLINE_MSG);
@@ -906,6 +1046,10 @@ function reopen() {
   for (const a of due) {
     const b = a.block;
     if (a.status === 'invalid' || a.status === 'login') { delete a.block; clearStrikes(a); }
+    else if (b.reason === 'proxy' && a.enabled && a.proxy) { // dò trước, vào được mới bật
+      b.until = now + PROXY_REST;
+      reach(a.proxy).then((ok) => { if (!ok || a.block !== b || busy.has(a.id)) return; unblockKeepLate(a); saveAcc(); if (!a.block) queueCheck([a]); tick(); });
+    }
     else if (isWeekBlock(b) && !b.retry && a.enabled) { b.since = b.since || blockUntil(b); b.until = now + RESET_CHECK; probe.push(a); } // kiểm tra trước, bật sau
     else { const once = a.autoResetAt; unblock(a, b.reason === 'busy'); if (once) a.autoResetAt = once; // hết giờ nghỉ không phải là đã chạy tốt: giữ dấu để không tự đặt lại lần hai
       if (a.enabled) open.push(a); }
@@ -936,6 +1080,7 @@ const queueOrder = () => jobs.filter((j) => j.status === 'queued').sort((a, b) =
 
 // Mỗi tài khoản chạy 1 job một lúc; nhiều tài khoản chạy song song.
 function tick() {
+  if (!stopping) pool.applyNext();
   if (stopping || settings.paused) return; // tạm dừng hàng chờ: không nhận mục mới, mục đang chạy vẫn chạy tiếp
   // Số luồng tối đa (0 = không giới hạn): chỉ dùng chừng ấy tài khoản cùng lúc, tài khoản nào bị khoá thì lấy tài khoản kế tiếp.
   const max = settings.maxThreads || 0;
@@ -1037,7 +1182,7 @@ app.get('/api/state', (req, res) => {
   const lim = (v) => Math.max(1, Math.min(5000, parseInt(v) || 60));
   const flt = (v) => (v in FILTERS ? v : 'all');
   res.json({
-    accounts: accounts.map(publicAcc), projects: projects.map((p) => ({ ...p, counts: pc.get(p.id) })), project: pid,
+    accounts: accounts.map(publicAcc), proxies: pool.view(), projects: projects.map((p) => ({ ...p, counts: pc.get(p.id) })), project: pid,
     stats, settings, costs: costTable(), limitSeen: limitSeen(), limitStats: limitStats(), dataNote: loadedAcc.note, hold: holdMsg(), history, platform: process.platform, update, disk: diskInfo(), autoLogin: autoLoginOn, login: loginCtl ? loginCtl.loginState() : null, windows: listWindows(),
     view: { video: buildView(pid, 'video', flt(q.vf), lim(q.vn), qpos), image: buildView(pid, 'image', flt(q.if), lim(q.in), qpos) },
   });
@@ -1100,12 +1245,14 @@ app.post('/api/disk/measure', async (req, res) => { await measureDisk(); res.jso
 
 app.post('/api/accounts', (req, res) => {
   const { name, cookie, group } = req.body || {};
+  let proxy;
+  try { proxy = pool.resolve(req.body?.proxy); } catch (e) { return res.status(400).json({ error: e.message }); }
   try {
     if (!parseCookies(cookie).length) throw new Error('Không đọc được cookie nào');
   } catch (e) {
     return res.status(400).json({ error: 'Cookie sai định dạng: ' + e.message });
   }
-  const acc = { id: crypto.randomUUID(), name: name || `Tài khoản ${accounts.length + 1}`, group: (group || '').trim(), cookie, enabled: true, status: 'new', done: 0 };
+  const acc = { id: crypto.randomUUID(), name: name || `Tài khoản ${accounts.length + 1}`, group: (group || '').trim(), cookie, proxy, enabled: true, status: 'new', done: 0 };
   accounts.push(acc);
   saveAcc();
   checkAccount(acc); // kiểm tra ngay cookie + hạn mức
@@ -1126,9 +1273,12 @@ app.post('/api/accounts/login', async (req, res) => {
   const acc = id ? accounts.find((a) => a.id === id) : null;
   if (id && !acc) return res.status(404).json({ error: 'Không tìm thấy tài khoản' });
   if (acc && busy.has(acc.id)) return res.status(409).json({ error: 'Tài khoản đang bận, thử lại sau' });
+  let proxy = req.body?.proxy;
+  try { if (!acc || proxy !== undefined) proxy = pool.resolve(proxy, acc); } catch (e) { return res.status(400).json({ error: e.message }); }
+  if (acc && proxy !== undefined && !setProxy(acc, proxy, false)) return res.status(409).json({ error: 'Tài khoản đang bận, thử lại sau' });
   loginBusy = true;
   try {
-    const cookie = await loginInteractive({ who: acc ? who(acc) : { name: `Tài khoản mới${name && name.trim() ? ': ' + name.trim() : ''}` } });
+    const cookie = await loginInteractive({ who: acc ? who(acc) : { name: `Tài khoản mới${name && name.trim() ? ': ' + name.trim() : ''}` }, proxy: acc ? acc.proxy : proxy });
     if (acc) {
       if (name && name.trim()) acc.name = name.trim();
       if (group !== undefined) acc.group = String(group).trim();
@@ -1137,7 +1287,7 @@ app.post('/api/accounts/login', async (req, res) => {
       saveAcc(); checkAccount(acc); tick();
       return res.json(publicAcc(acc));
     }
-    const a = { id: crypto.randomUUID(), name: (name && name.trim()) || `Tài khoản ${accounts.length + 1}`, group: (group || '').trim(), cookie, enabled: true, status: 'new', done: 0 };
+    const a = { id: crypto.randomUUID(), name: (name && name.trim()) || `Tài khoản ${accounts.length + 1}`, group: (group || '').trim(), cookie, proxy, enabled: true, status: 'new', done: 0 };
     accounts.push(a);
     saveAcc(); checkAccount(a);
     res.json(publicAcc(a));
@@ -1155,7 +1305,7 @@ let loginCtl = null; // { loginState, pumpLogin } khi autologin.js đang bật
 try {
   const al = require('./autologin');
   if (al.ENABLED) {
-    loginCtl = al.install(app, { getAccounts: () => accounts, who, saveAcc, busy, tick, dropSession, checkAccount: (a) => { queueCheck([a]); tick(); }, clearStrikes, setCheckpoint, leaveCheckpoint, getParallel: () => settings.loginParallel });
+    loginCtl = al.install(app, { getAccounts: () => accounts, who, saveAcc, busy, tick, dropSession, checkAccount: (a) => { queueCheck([a]); tick(); }, clearStrikes, setCheckpoint, leaveCheckpoint, setProxy, pool, netFault, getParallel: () => settings.loginParallel });
     autoLoginOn = true;
   }
 } catch (e) {
@@ -1165,7 +1315,10 @@ try {
 app.patch('/api/accounts/:id', async (req, res) => {
   const acc = accounts.find((a) => a.id === req.params.id);
   if (!acc) return res.status(404).end();
-  const { name, cookie, enabled, group, email, password, otpUrl } = req.body || {};
+  const { name, cookie, enabled, group, email, password, otpUrl, proxy } = req.body || {};
+  if (proxy !== undefined) {
+    try { if (!setProxy(acc, proxy, !cookie)) return res.status(409).json({ error: 'Tài khoản đang bận, chưa đổi được proxy. Thử lại sau' }); } catch (e) { return res.status(400).json({ error: e.message }); }
+  }
   if (name !== undefined && name.trim()) acc.name = name.trim();
   if (email !== undefined) acc.email = String(email).trim();
   if (password !== undefined) acc.password = String(password);
@@ -1189,6 +1342,38 @@ app.patch('/api/accounts/:id', async (req, res) => {
   res.json(publicAcc(acc));
 });
 
+// Thông tin bị che trong danh sách (mật khẩu, link OTP, cookie, proxy): chỉ trả về từng mục khi người dùng bấm hiện, chép hoặc sửa.
+const SECRETS = ['password', 'otpUrl', 'cookie', 'proxy'];
+app.get('/api/accounts/:id/secret/:field', (req, res) => {
+  // Chỉ nhận khi mở bằng địa chỉ của máy này, để trang web lạ không mượn tên miền của nó mà đọc được.
+  if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(req.headers.host || '')) return res.status(403).json({ error: 'Không được phép' });
+  const acc = accounts.find((a) => a.id === req.params.id);
+  if (!acc || !SECRETS.includes(req.params.field)) return res.status(404).json({ error: 'Không tìm thấy' });
+  res.set('Cache-Control', 'no-store').json({ value: acc[req.params.field] || '' });
+});
+pool.install(app);
+// Gán proxy hàng loạt theo số thứ tự tài khoản, mỗi dòng một proxy. Body: { ids, text }. text trống = bỏ proxy.
+// Body { ids, mode: 'pool' }: tự chia từ kho cho tài khoản chưa có proxy hoặc proxy đang chết; proxy còn tốt thì giữ nguyên.
+app.post('/api/accounts/proxy-bulk', (req, res) => {
+  const { ids, text = '', mode } = req.body || {};
+  const want = new Set(ids || []), list = accounts.filter((a) => want.has(a.id));
+  if (mode === 'pool') {
+    const need = list.filter((a) => !a.nextProxy && (!a.proxy || pool.isDead(a.proxy))), free = need.filter((a) => !busy.has(a.id) && !resetting.has(a.id));
+    const { out } = pool.assign(free.length), got = free.filter((a, i) => out[i] && setProxy(a, out[i]));
+    saveAcc();
+    tick();
+    return res.json({ count: got.length, kept: list.length - need.length, skipped: need.filter((a) => !free.includes(a)).map((a) => a.name), left: out.filter((x) => !x).length, extra: 0 });
+  }
+  const lines = String(text).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  // Một dòng sai là không gán gì cả, để các dòng sau không bị lệch sang tài khoản khác.
+  for (let i = 0; i < lines.length; i++) { try { parseProxy(lines[i]); } catch (e) { return res.status(400).json({ error: `Dòng ${i + 1}: ${e.message}` }); } }
+  const todo = lines.length ? list.slice(0, lines.length) : list;
+  const skipped = todo.filter((a, i) => !setProxy(a, lines[i] || '')).map((a) => a.name);
+  saveAcc();
+  tick();
+  res.json({ count: todo.length - skipped.length, skipped, left: list.length - todo.length, extra: Math.max(0, lines.length - list.length) });
+});
+
 const CP_MSG = 'Tài khoản đang bị checkpoint. Xác minh xong thì bấm “Đã xác minh, dùng lại”';
 app.post('/api/accounts/:id/check', (req, res) => {
   const acc = accounts.find((a) => a.id === req.params.id);
@@ -1206,7 +1391,7 @@ app.post('/api/accounts/:id/browser', (req, res) => {
   if (browserOpen.has(acc.id)) return res.status(409).json({ error: 'Cửa sổ của tài khoản này đang mở rồi' });
   browserOpen.add(acc.id);
   res.json({ ok: true });
-  openAccountBrowser(acc.cookie, who(acc))
+  openAccountBrowser(acc.cookie, who(acc), acc.proxy)
     .then((cookie) => {
       if (cookie && accounts.includes(acc)) { acc.cookie = cookie; saveAcc(); }
     })
@@ -1293,8 +1478,8 @@ app.post('/api/accounts/bulk-act', (req, res) => {
     return res.json({ count: login.length, skipped: list.length - cp.length, manual: cp.filter((a) => !login.includes(a)).map((a) => a.name) });
   }
   else if (action === 'unblock') { const b = list.filter((a) => a.block && !a.checkpoint && !busy.has(a.id) && a.status !== 'login'); b.forEach((a) => unblock(a)); n = b.length; }
-  else if (action === 'reset') n = queueReset(list.filter((a) => !busy.has(a.id)));
-  else if (action === 'enable') list.filter((a) => !a.checkpoint).forEach((a) => { const r = turnOn(a); if (r) manual.push(...r.manual); });
+  else if (action === 'reset') n = queueReset(list.filter((a) => !busy.has(a.id)), true);
+  else if (action === 'enable') { const go = list.filter((a) => !a.checkpoint); n = go.length; go.forEach((a) => { const r = turnOn(a); if (r) manual.push(...r.manual); }); }
   else if (action === 'disable') list.forEach((a) => { a.enabled = false; });
   else if (action === 'group') list.forEach((a) => { a.group = String(group).trim(); });
   else return res.status(400).json({ error: 'Thao tác không hợp lệ' });
@@ -1510,7 +1695,8 @@ app.delete('/api/projects/:id', (req, res) => {
 });
 
 app.post('/api/settings', async (req, res) => {
-  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB, paused, maxThreads, loginParallel, usageLimit, usageAuto, keepLimit, busyRestMin, busyWaitMin, busyRetry } = req.body || {};
+  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB, paused, maxThreads, loginParallel, usageLimit, usageAuto, keepLimit, busyRestMin, busyWaitMin, busyRetry, proxyMax } = req.body || {};
+  if (proxyMax !== undefined) settings.proxyMax = Math.max(1, Math.min(1000, Math.round(+proxyMax) || 5));
   if (busyRetry !== undefined) settings.busyRetry = Math.max(0, Math.min(5, Math.round(+busyRetry) || 0));
   if (busyRestMin !== undefined) settings.busyRestMin = Math.max(1, Math.min(240, Math.round(+busyRestMin) || 10));
   if (busyWaitMin !== undefined) settings.busyWaitMin = Math.max(1, Math.min(60, Math.round(+busyWaitMin) || 10));

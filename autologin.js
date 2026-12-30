@@ -11,6 +11,7 @@ const ENABLED = true;
 const crypto = require('crypto');
 const { chromium } = require('playwright');
 const { MUSE_URL, INPUT_SEL, USER_AGENT, labelWindow } = require('./muse');
+const { isProxy, parseProxy, proxyOpt, proxyMsg, gotoVia } = require('./proxy');
 
 // Đọc mã OTP mới nhất trên trang lấy mã (VD otp.haiproxy.top/read?...). Trang dựng bằng JS nên phải mở bằng trình duyệt.
 // Trả về { code, stamp } — stamp là dòng "Use code … · giờ" để biết mã đã đổi chưa.
@@ -28,6 +29,29 @@ async function readOtp(page, url) {
     if (r.code) return r;
   }
   return { code: null, stamp: '' };
+}
+
+// Link hộp thư kiểu Mailluna: https://mailluna.io.vn/<email>_read_mailbox_otp. Trang này lấy thư từ /public/messages (JSON),
+// nên đọc thẳng ở đó, không cần mở trang. Trả về địa chỉ JSON, null nếu không phải loại link này.
+function mailboxApi(url) {
+  const m = /^(https?:\/\/[^/]+)\/([^/?#]+)_read_mailbox_otp\/?(?:[?#].*)?$/i.exec(url || '');
+  if (!m) return null;
+  let email = m[2];
+  try { email = decodeURIComponent(email); } catch {}
+  return `${m[1]}/public/messages?email=${encodeURIComponent(email)}&limit=50`;
+}
+// Thư mới nhất có mã 6 số. Có thư của Meta / Muse thì chỉ xét các thư đó, để không lấy nhầm mã của dịch vụ khác.
+function pickOtp(messages) {
+  const all = (messages || []).map((m) => ({ ...m, code: (/(?<!\d)\d{6}(?!\d)/.exec(`${m.otp || ''} ${m.subject || ''}`) || [])[0] })).filter((m) => m.code);
+  const ours = all.filter((m) => /\b(meta|muse|facebook|instagram)/i.test(`${m.sender || ''} ${m.subject || ''}`));
+  const top = (ours.length ? ours : all).sort((a, b) => (b.received_at || 0) - (a.received_at || 0))[0];
+  return top ? { code: top.code, stamp: `${top.id || ''}|${top.received_at || ''}|${top.code}` } : { code: null, stamp: '' };
+}
+async function readMailbox(request, api) {
+  const r = await request.get(api, { headers: { Accept: 'application/json' }, timeout: 20000 });
+  const d = await r.json().catch(() => null);
+  if (!r.ok() || !d || !Array.isArray(d.messages)) throw new Error(`hộp thư trả lỗi ${(d && d.error) || r.status()}`);
+  return pickOtp(d.messages);
 }
 
 // Đóng các popup Muse hay hiện sau khi đăng nhập (giới thiệu, "Kết nối với Muse"…): bấm Esc, rồi nút X/Đóng nếu còn.
@@ -69,27 +93,28 @@ async function isCheckpoint(page) {
 // Trang hộp thư tạm tool không đọc mã được → bỏ qua link, chỉ đăng nhập bằng mật khẩu.
 const UNREADABLE_OTP = /^https?:\/\/([^/]+\.)?tempmail\.plus(\/|$)/i;
 
-async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 5 * 60000, slot = 0, slots = 1, ctl = {}, who }) {
+async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 5 * 60000, slot = 0, slots = 1, ctl = {}, who, proxy }) {
   if (UNREADABLE_OTP.test(otpUrl || '')) otpUrl = '';
   const b = await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] });
   ctl.browser = b; // để người dùng dừng / bỏ qua giữa chừng
   try {
     if (ctl.cancelled) throw new Error('Đã dừng đăng nhập');
-    const ctx = await b.newContext({ viewport: null, locale: 'vi-VN', userAgent: USER_AGENT });
+    const ctx = await b.newContext({ viewport: null, locale: 'vi-VN', userAgent: USER_AGENT, ...proxyOpt(proxy) });
     await labelWindow(ctx, who, 'login');
     const page = await ctx.newPage();
     await placeWindow(page, slot, slots).catch(() => {});
     const closed = () => !b.isConnected() || page.isClosed();
-    const otpPage = otpUrl ? await ctx.newPage() : null;
+    const box = mailboxApi(otpUrl), otpPage = otpUrl && !box ? await ctx.newPage() : null;
+    const readCode = box ? () => readMailbox(ctx.request, box) : otpPage ? () => readOtp(otpPage, otpUrl) : null;
     let lastStamp = '';
-    if (otpPage) {
-      lastStamp = (await readOtp(otpPage, otpUrl).catch(() => ({}))).stamp || ''; // mã cũ, để không dùng nhầm
+    if (readCode) {
+      lastStamp = (await readCode().catch(() => ({}))).stamp || ''; // mã cũ, để không dùng nhầm
       await page.bringToFront();
     }
 
     log('Mở muse.ai, nhập email');
     // Không chờ "networkidle": Muse luôn giữ kết nối mở nên sẽ phải chờ hết giờ. Ô email hiện là gõ ngay.
-    await page.goto(MUSE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+    await gotoVia(page, MUSE_URL, proxy).catch((e) => { if (e.proxy) throw e; });
     const emailBox = page.locator('input[autocomplete~="username"], input[placeholder*="email" i]').first();
     const codeBox = page.locator('input[autocomplete="one-time-code"]').first();
     const passBox = page.locator('input[type="password"]').first();
@@ -174,19 +199,19 @@ async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 
             continue;
           }
         }
-        if (!otpPage) {
+        if (!readCode) {
           log('Muse cần mã OTP nhưng không có link lấy mã — nhập mã trong cửa sổ');
           await page.waitForTimeout(3000);
           continue;
         }
         log('Chờ mã OTP mới…');
-        let got = null;
+        let got = null, why = '';
         for (let i = 0; i < 30 && !got && !closed(); i++) {
-          const r = await readOtp(otpPage, otpUrl).catch(() => ({}));
+          const r = await readCode().then((x) => { why = ''; return x; }, (e) => { why = e.message.split('\n')[0]; return {}; });
           if (r.code && r.stamp !== lastStamp && !usedCodes.has(r.code)) got = r;
           else await page.waitForTimeout(4000);
         }
-        if (!got) throw new Error('Chờ 2 phút không thấy mã OTP mới trên link lấy mã');
+        if (!got) throw new Error('Chờ 2 phút không thấy mã OTP mới trên link lấy mã' + (why ? `: ${why}` : ''));
         lastStamp = got.stamp;
         usedCodes.add(got.code);
         await page.bringToFront();
@@ -213,17 +238,18 @@ async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 
   }
 }
 
-// Một dòng danh sách: email | mật khẩu | link OTP (mật khẩu hoặc link OTP có thể bỏ trống/bỏ qua).
+// Một dòng danh sách: email | mật khẩu | link OTP | proxy (phần nào không có thì bỏ trống/bỏ qua).
 function parseAccLine(line) {
   const parts = line.split('|').map((x) => x.trim());
   const email = parts.shift();
   if (!email || !/^\S+@\S+\.\S+$/.test(email)) return null;
-  let password = '', otpUrl = '';
+  let password = '', otpUrl = '', proxy = '';
   for (const x of parts) {
     if (!x) continue;
-    if (/^https?:\/\//i.test(x)) otpUrl = x; else if (!password) password = x;
+    if (isProxy(x)) { try { parseProxy(x); } catch { return null; } proxy = x; }
+    else if (/^https?:\/\//i.test(x)) otpUrl = x; else if (!password) password = x;
   }
-  return { email, password, otpUrl };
+  return { email, password, otpUrl, proxy };
 }
 
 // Gắn API vào server. deps: { getAccounts, saveAcc, busy, tick, dropSession, checkAccount, clearStrikes, getParallel }
@@ -232,25 +258,57 @@ function install(app, deps) {
   const { saveAcc, busy, tick, dropSession, checkAccount, clearStrikes, getParallel } = deps;
   const A = deps.getAccounts;
 
-  // Thêm nhiều tài khoản một lượt. Body: { text, group }. Email đã có thì cập nhật mật khẩu/link.
-  app.post('/api/accounts/bulk', (req, res) => {
-    const { text = '', group = '' } = req.body || {};
-    const lines = String(text).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const bad = [], ids = [];
-    let added = 0, updated = 0;
-    for (const line of lines) {
+  // Đọc danh sách dán vào và chia proxy trong kho cho tài khoản mới chưa ghi proxy, theo thứ tự từ trên xuống.
+  // Email đã có trong tool thì giữ proxy cũ, trừ khi dòng đó ghi proxy khác. short = tài khoản không còn proxy để chia.
+  function planBulk(text) {
+    const bad = [], items = [], seen = new Map();
+    String(text).split(/\r?\n/).forEach((l, i) => {
+      const line = l.trim();
+      if (!line) return;
       const p = parseAccLine(line);
-      if (!p) { bad.push(line.slice(0, 60)); continue; }
-      const key = p.email.toLowerCase();
-      let acc = A().find((a) => (a.email || '').toLowerCase() === key) || A().find((a) => !a.email && (a.name || '').trim().toLowerCase() === key);
+      if (!p) return bad.push({ i, text: line.slice(0, 60) });
+      const key = p.email.toLowerCase(), was = seen.get(key);
+      if (was) { // một email dán 2 lần: gộp lại, dòng sau bổ sung cho dòng trước
+        was.lines.push(i);
+        for (const k of ['password', 'otpUrl', 'proxy']) if (p[k]) was.p[k] = p[k];
+        return;
+      }
+      const acc = A().find((a) => (a.email || '').toLowerCase() === key) || A().find((a) => !a.email && (a.name || '').trim().toLowerCase() === key);
+      const it = { lines: [i], p, acc };
+      seen.set(key, it);
+      items.push(it);
+    });
+    const keyOf = deps.pool.keyOf, need = items.filter((x) => !x.acc && !x.p.proxy);
+    const own = items.filter((x) => x.p.proxy && !(x.acc && keyOf(x.acc.nextProxy || x.acc.proxy) === keyOf(x.p.proxy)));
+    const { out, free, over } = deps.pool.assign(need.length, own.map((x) => x.p.proxy));
+    need.forEach((x, i) => { x.auto = out[i]; });
+    return { items, bad, own: own.length, pool: out.filter(Boolean).length, short: need.filter((x) => !x.auto), free, over };
+  }
+  // Xem trước khi thêm. Không trả mật khẩu hay proxy về.
+  app.post('/api/accounts/bulk-plan', (req, res) => {
+    const r = planBulk((req.body || {}).text || '');
+    res.json({ added: r.items.filter((x) => !x.acc).length, updated: r.items.filter((x) => x.acc).length, bad: r.bad.map((x) => x.i), own: r.own, pool: r.pool, free: r.free, over: r.over, checking: deps.pool.checkingCount(), short: r.short.map((x) => ({ email: x.p.email, lines: x.lines })) });
+  });
+
+  // Thêm nhiều tài khoản một lượt. Body: { text, group, direct }. Email đã có thì cập nhật mật khẩu/link.
+  // direct = số tài khoản thiếu proxy mà người dùng đồng ý cho dùng mạng máy; thiếu nhiều hơn số đó thì không thêm gì.
+  app.post('/api/accounts/bulk', (req, res) => {
+    const { text = '', group = '', direct = 0 } = req.body || {};
+    const plan = planBulk(text);
+    if (plan.short.length > (+direct || 0)) return res.status(409).json({ error: `Thiếu proxy cho ${plan.short.length} tài khoản, chưa thêm gì` });
+    const bad = plan.bad.map((x) => x.text), ids = [];
+    let added = 0, updated = 0;
+    for (const { p, acc: old, auto } of plan.items) {
+      let acc = old;
       if (acc) {
         acc.email = p.email;
         if (p.password) acc.password = p.password;
         if (p.otpUrl) acc.otpUrl = p.otpUrl;
+        if (p.proxy && !deps.setProxy(acc, p.proxy, false)) { bad.push(`${p.email}: đang bận, chưa đổi proxy`); }
         if (group.trim()) acc.group = group.trim();
         updated++;
       } else {
-        acc = { id: crypto.randomUUID(), name: p.email, email: p.email, password: p.password, otpUrl: p.otpUrl, group: group.trim(), cookie: '', enabled: true, status: 'invalid', lastError: 'Chưa đăng nhập', done: 0 };
+        acc = { id: crypto.randomUUID(), name: p.email, email: p.email, password: p.password, otpUrl: p.otpUrl, proxy: p.proxy || auto || '', group: group.trim(), cookie: '', enabled: true, status: 'invalid', lastError: 'Chưa đăng nhập', done: 0 };
         A().push(acc);
         added++;
       }
@@ -281,14 +339,16 @@ function install(app, deps) {
       running.set(acc.id, { ctl, slot });
       busy.add(acc.id);
       acc.status = 'login'; acc.lastError = null; acc.loginMsg = 'Đang mở trình duyệt…';
-      autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; }, slot, slots: Math.max(getParallel(), slot + 1), ctl, who: deps.who(acc) })
+      autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; }, slot, slots: Math.max(getParallel(), slot + 1), ctl, who: deps.who(acc), proxy: acc.proxy })
         .then(async (cookie) => {
           acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null; clearStrikes(acc); deps.leaveCheckpoint(acc);
           await dropSession(acc);
           done++;
           return true;
         })
-        .catch((e) => {
+        .catch(async (e) => {
+          // Lỗi không rõ mà proxy đang chết thì nói thẳng là do proxy.
+          if (!ctl.cancelled && !e.checkpoint && !e.proxy && acc.proxy && (await deps.netFault(acc)) === 'proxy') e = new Error(proxyMsg(acc.proxy));
           if (ctl.cancelled) { restore(acc, prev); stopped++; return false; }
           acc.status = 'invalid'; acc.lastError = 'Đăng nhập lỗi: ' + e.message;
           if (e.checkpoint) deps.setCheckpoint(acc);
@@ -368,4 +428,4 @@ function install(app, deps) {
   return { loginState, pumpLogin, startLogin, canLogin, hasLogin };
 }
 
-module.exports = { ENABLED, install, autoLogin, readOtp, parseAccLine, closePopups };
+module.exports = { ENABLED, install, autoLogin, readOtp, parseAccLine, closePopups, mailboxApi, pickOtp, readMailbox };

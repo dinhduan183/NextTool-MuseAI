@@ -82,9 +82,21 @@ Mật khẩu chỉ gõ trên trang muse.ai, tool không đọc và không lưu m
 2. Mở muse.ai (đã đăng nhập) → bấm biểu tượng Cookie-Editor → **Export** → **JSON**.
 3. Dán vào ô cookie trong tool → **Lưu & kiểm tra**.
 
-Sau khi thêm, tool tự kiểm tra cookie và hạn mức. Thẻ tài khoản hiện **Sẵn sàng** là dùng được.
+Sau khi thêm, tool tự kiểm tra cookie và hạn mức. Trạng thái hiện **Sẵn sàng** là dùng được.
 
-Khi cookie hết hạn, thẻ tài khoản báo **Cookie lỗi** và mục Tài khoản ở sidebar có số đỏ — bấm **🔑 Đăng nhập lại** trên thẻ đó.
+**Proxy riêng cho từng tài khoản (không bắt buộc)**
+
+- **Kho proxy** (nút trên trang Tài khoản): dán sẵn proxy, mỗi dòng một cái dạng `ip:port:user:pass`, và đặt mỗi proxy gắn tối đa bao nhiêu tài khoản (mặc định 5).
+- Thêm nhiều tài khoản: tool tự chia proxy trong kho. Không đủ proxy thì tool cảnh báo ngay, bạn đồng ý cho các tài khoản thiếu dùng mạng máy, hoặc xoá các dòng đó, hoặc thêm proxy vào kho.
+- **Đổi proxy** trong kho: thay bằng một proxy mới chưa có trong kho, mọi tài khoản đang dùng proxy cũ đổi theo. Tài khoản đang chạy thì làm xong mới chuyển.
+- Một tài khoản: bấm ô **Proxy** trên dòng của tài khoản, chọn trong kho hoặc nhập proxy khác.
+- Nhiều tài khoản: tick chọn → **Proxy** → tự chia từ kho, hoặc dán danh sách proxy.
+- Muốn chỉ định proxy khi thêm hàng loạt: `email | mật khẩu | link lấy OTP | proxy`.
+- Proxy lỗi thì chỉ tài khoản đó tạm nghỉ, tool dò lại mỗi 10 phút và không tự chuyển về mạng máy.
+- Lá cờ là nước của IP mà Muse nhìn thấy. Tool dò bằng trang cloudflare.com, mở qua chính proxy đó.
+- Dùng proxy HTTP. SOCKS5 có mật khẩu không dùng được.
+
+Khi cookie hết hạn, tài khoản báo **Cần đăng nhập** và mục Tài khoản ở sidebar có số đỏ — bấm **Đăng nhập lại** trên dòng đó.
 
 ## 5. Tạo video / ảnh
 
@@ -107,10 +119,10 @@ Tài khoản, cookie, dự án và video/ảnh đã tạo được giữ nguyên
 
 | Thư mục | Chứa gì |
 |---|---|
-| `data/` | Cookie tài khoản, danh sách việc, dự án, lịch sử prompt, ảnh đã upload |
+| `data/` | Cookie, mật khẩu và proxy của tài khoản, danh sách việc, dự án, lịch sử prompt, ảnh đã upload |
 | `output/` | Video và ảnh đã tạo |
 
-- Tất cả chỉ lưu trên máy bạn, không gửi đi đâu ngoài muse.ai.
+- Tất cả chỉ lưu trên máy bạn, không gửi đi đâu ngoài muse.ai. Riêng để biết proxy thuộc nước nào, tool mở một trang của cloudflare.com, không kèm thông tin tài khoản.
 - **Không chia sẻ thư mục `data/`** — trong đó có cookie đăng nhập tài khoản.
 - Chuyển sang máy khác: chép cả thư mục tool (có thể bỏ `node_modules/`), giữ `data/` nếu muốn giữ tài khoản.
 
@@ -121,7 +133,7 @@ Tài khoản, cookie, dự án và video/ảnh đã tạo được giữ nguyên
 | `node` không được nhận diện | Chưa cài Node.js, hoặc cần tắt mở lại Command Prompt / Terminal sau khi cài |
 | Cài đặt bị lỗi giữa chừng | Kiểm tra mạng rồi chạy lại `npm install` (hoặc bấm lại file `.bat`) |
 | Báo cổng 3456 đang bận | Tool đang chạy ở cửa sổ khác — đóng cửa sổ đó, hoặc mở thẳng <http://localhost:3456> |
-| Thẻ tài khoản báo **Cookie lỗi** | Bấm **🔑 Đăng nhập lại** trên thẻ |
+| Tài khoản báo **Cần đăng nhập** | Bấm **Đăng nhập lại** trên dòng đó |
 | Video chờ mãi không chạy | Xem dải cảnh báo đỏ — có thể không còn tài khoản khả dụng |
 | Không thấy thông báo khi xong | Bật quyền thông báo trong cài đặt hệ thống, và bật **Cài đặt → Thông báo khi xong** |
 

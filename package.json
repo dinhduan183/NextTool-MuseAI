@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "2.3.0",
+  "version": "3.0.0",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Thêm tab Checkpoint: tài khoản bị Meta bắt xác minh được tắt hẳn và để riêng, tool không dùng, không tự bật lại, các nút hàng loạt cũng bỏ qua. Xác minh xong thì bấm “Đã xác minh, dùng lại”. Tài khoản đang bị checkpoint tự chuyển sang tab này khi mở bản mới."
+  "changelog": "Kho proxy: dán sẵn proxy, tool tự chia cho tài khoản mới, đặt số tài khoản tối đa mỗi proxy, đổi một proxy là mọi tài khoản đang dùng đổi theo. Trang Tài khoản thành bảng danh sách có bộ lọc, cờ quốc gia, bấm ô để xem hoặc sửa. Đặt lại Muse mở cửa sổ cho bạn xem, đếm ngược 5 giây để kịp huỷ. Đọc được mã OTP từ link hộp thư Mailluna."
 }

@@ -1,6 +1,6 @@
 # ToolMuse (NextTool - Muse AI): tài liệu cho agent và chuyên gia
 
-Cập nhật 30/12/2026, v2.3.0. Cách cài và cách dùng: xem `README.md`.
+Cập nhật 30/12/2026, v3.0.0. Cách cài và cách dùng: xem `README.md`.
 
 ## 1. Mục đích
 
@@ -32,8 +32,11 @@ Node.js 18+, Express, Playwright (Chromium). Không có bước build, chưa có
 | `reply.js` | Hiểu câu trả lời bằng chữ của Muse (quá tải, hết lượt, lỗi vùng, vi phạm…) |
 | `quota.js` | Đọc ngày reset hạn mức tuần |
 | `autologin.js` | Tự đăng nhập bằng email, mật khẩu, link OTP; tắt được bằng `ENABLED` |
+| `proxy.js` | Đọc proxy của từng tài khoản, mở trang qua proxy (`gotoVia`) |
+| `pool.js` | Kho proxy: chia proxy cho tài khoản mới, đổi proxy cho cả nhóm, dò sống/chết |
 | `store.js` | Ghi file an toàn, sao lưu danh sách tài khoản |
 | `public/index.html` | Toàn bộ giao diện |
+| `public/flags/` | Ảnh cờ các nước (từ flag-icons, giấy phép MIT); Chrome trên Windows không hiện được cờ emoji |
 
 Dữ liệu lưu bằng file JSON trong `data/`, không có database. Nhật ký từng prompt nằm trong `data/logs/`. Server chỉ nghe ở `127.0.0.1:3456`.
 
@@ -69,15 +72,26 @@ Với dòng 8 và 9, prompt đã lỗi ở 3 tài khoản đang chạy tốt th�
 
 **Video tới trễ.** Prompt đã gửi mà tool bỏ ngang (bấm Dừng, bỏ qua, hết giờ, mất mạng, tắt tool) được nhớ trong `acc.late` 2 tiếng, và tài khoản nghỉ `busyRestMin` phút. Video bị gắn **Cần xem lại** khi Muse nhắc tới video khác (`readOthers`), khi nhiều video hiện ra cùng lúc, hoặc khi tài khoản còn video dở mà video mới tới trước 45 giây.
 
-**Đặt lại Muse** (`reset`, `waitReady` trong `muse.js`; `runReset`, `pumpDue`, `canAutoReset` trong `server.js`). Chỉ bấm xác nhận đúng 1 lần. Sau đó tải lại trang, chờ Muse kết nối và đứng yên 10 giây (tối đa 3 phút) mới báo xong. Không thấy Muse xác nhận thì so lịch sử chat trước và sau để kết luận. Đặt lại xong tài khoản nghỉ 1 phút. Tài khoản lỗi vùng còn video dở thì chờ hết giờ nghỉ mới tự đặt lại (`acc.resetDue`). `acc.autoResetAt` chặn tự đặt lại lần hai khi chưa tạo được gì.
+**Đặt lại Muse** (`reset`, `waitReady` trong `muse.js`; `runReset`, `pumpDue`, `canAutoReset` trong `server.js`). Chỉ bấm xác nhận đúng 1 lần. Người dùng tự bấm thì chạy trong cửa sổ thật (`opts.show`), dải tên ghi bước đang làm, đếm ngược 5 giây trước khi xác nhận: đóng cửa sổ trước đó là huỷ (`e.cancelled`), đóng sau đó thì tool kiểm tra tiếp ở chế độ ngầm. Xong thì cửa sổ tự đóng, lỗi thì để lại cho người dùng xem. Cửa sổ rộng tối thiểu 1200px (`placeWide`); đừng thu nhỏ trang bằng scale, sẽ bấm trượt nút. Tool tự đặt lại thì chạy ngầm. Sau đó tải lại trang, chờ Muse kết nối và đứng yên 10 giây (tối đa 3 phút) mới báo xong. Không thấy Muse xác nhận thì so lịch sử chat trước và sau để kết luận. Đặt lại xong tài khoản nghỉ 1 phút. Tài khoản lỗi vùng còn video dở thì chờ hết giờ nghỉ mới tự đặt lại (`acc.resetDue`). `acc.autoResetAt` chặn tự đặt lại lần hai khi chưa tạo được gì.
+
+**Link lấy OTP** (`autologin.js`) có 2 loại: trang phải mở bằng trình duyệt để dò mã (`readOtp`), và hộp thư kiểu Mailluna `https://<tên miền>/<email>_read_mailbox_otp` đọc thẳng JSON ở `/public/messages` (`mailboxApi`, `readMailbox`, `pickOtp`: lấy thư mới nhất, ưu tiên thư của Meta/Muse). Cả hai trả về `{ code, stamp }`; `stamp` để không dùng lại mã cũ.
 
 **Mất đăng nhập** chỉ được kết luận khi thấy màn hình đăng nhập của Muse (`waitChat`). Trang chậm thì mở lại 1 lần rồi báo lỗi thường.
 
 **Tự lưu cookie** (`keepCookies` trong `muse.js`). Muse có lúc đổi cookie đăng nhập trong khi dùng. Khi mở trang, xong prompt và đóng trang, tool lưu lại cookie nếu cookie `hatch_*` đã đổi hoặc được gia hạn. Không lưu khi trang không ở ô chat, hoặc khi cookie của tài khoản vừa được thay từ nơi khác.
 
-**Nhóm tài khoản trên giao diện** (`accGroupOf`): Hoạt động, Đang nghỉ, Cần bạn xử lý, Đã tắt, Checkpoint. Kiểm tra hay đăng nhập không làm đổi nhóm, chỉ kết quả mới đổi. Thẻ luôn xếp theo số thứ tự.
+**Nhóm tài khoản trên giao diện** (`accGroupOf`): Hoạt động, Đang nghỉ, Cần bạn xử lý, Đã tắt, Checkpoint. Kiểm tra hay đăng nhập không làm đổi nhóm, chỉ kết quả mới đổi. Trang Tài khoản là một bảng (`renderAccs`, `accRow`), mỗi tài khoản một dòng, mặc định xếp theo số thứ tự. Lọc theo trạng thái, nhóm, quốc gia (`accView`, nhớ trong trình duyệt). Bấm tên hoặc trạng thái để mở bảng chi tiết (`renderDrawer`), bấm ô để xem/sửa (`openCell`). Mật khẩu, link OTP, cookie, proxy đầy đủ không nằm trong `/api/state`, chỉ lấy từng mục qua `/api/accounts/:id/secret/:field` khi người dùng bấm.
 
-**Checkpoint** (`acc.checkpoint`; `setCheckpoint`, `leaveCheckpoint` trong `server.js`). Khi tự đăng nhập mà Meta bắt xác minh "Confirm you're human", tài khoản bị tắt hẳn và chỉ hiện ở tab Checkpoint. Kiểm tra, đăng nhập và bật hàng loạt đều bỏ qua. Chỉ ra khỏi tab khi người dùng bấm "Đã xác minh, dùng lại" và đăng nhập được, tự đăng nhập bằng cửa sổ, hoặc dán cookie mới. Tool không tự vượt checkpoint.
+**Checkpoint** (`acc.checkpoint`; `setCheckpoint`, `leaveCheckpoint` trong `server.js`). Khi tự đăng nhập mà Meta bắt xác minh "Confirm you're human", tài khoản bị tắt hẳn, xếp vào tab Checkpoint (tab Tất cả cũng hiện). Kiểm tra, đăng nhập và bật hàng loạt đều bỏ qua. Chỉ ra khỏi tab khi người dùng bấm "Đã xác minh, dùng lại" và đăng nhập được, tự đăng nhập bằng cửa sổ, hoặc dán cookie mới. Tool không tự vượt checkpoint.
+
+**Proxy riêng** (`acc.proxy`; `proxy.js`, `setProxy`, `restProxy`, `netFault` trong `server.js`). Mỗi tài khoản có thể có một proxy, dùng cho mọi lần mở trình duyệt: chạy prompt, kiểm tra, đăng nhập, Mở muse.ai. Để trống là dùng mạng máy. `netFault` phân biệt proxy chết với mất mạng. Proxy chết thì chỉ tài khoản đó nghỉ (`block.reason = 'proxy'`), không tính lỗi, prompt sang tài khoản khác, cứ 10 phút dò lại. Tool không bao giờ tự chuyển về mạng máy. Mất mạng chỉ được kết luận khi mạng máy và proxy của các tài khoản khác đều không vào được Muse. Sai mật khẩu proxy thì Chromium trả trang mã 407 chứ không báo lỗi. `/api/state` chỉ trả về `ip:port`, không trả user và mật khẩu. Không hỗ trợ SOCKS5 có mật khẩu (giới hạn của Chromium). Quốc gia (`findGeo`, `acc.geo`, `lookupGeo`) lấy từ `cloudflare.com/cdn-cgi/trace` mở qua chính proxy đó, là nước của IP đi ra; dò khi đổi proxy, khi bấm Kiểm tra và khi số liệu cũ hơn 6 tiếng. Đổi sang nước khác thì cảnh báo 3 ngày.
+
+**Kho proxy** (`pool.js`, lưu ở `data/proxies.json`). Tài khoản vẫn giữ chuỗi proxy của riêng nó; kho nối với tài khoản bằng `ip:port` + user (`keyOf`), khác mật khẩu vẫn là một proxy. Proxy gắn trên tài khoản mà chưa có trong kho thì tự được đưa vào (`sync`, gọi trong `saveAcc`). Mỗi proxy nhận tối đa `proxyMax` tài khoản (mặc định 5), chỉ áp dụng khi tool tự chia; gán tay hoặc ghi proxy trong dòng thì chỉ cảnh báo.
+
+- Thêm hàng loạt (`planBulk` trong `autologin.js`): chia đều, proxy ít tài khoản nhất trước, bỏ qua proxy chết. Thiếu chỗ thì các tài khoản phía dưới bị thiếu; người dùng phải đồng ý cho dùng mạng máy (`direct`) hoặc xoá các dòng đó, server cũng chặn chứ không chỉ giao diện.
+- Đổi proxy A thành B (`replace`): B phải là proxy mới, chưa có trong kho, và dò vào được Muse. Mọi tài khoản của A đổi theo, kể cả đang tắt hay checkpoint; tài khoản đang bận thì ghi `acc.nextProxy`, rảnh mới chuyển (`applyNext`, gọi trong `tick`).
+- Proxy chết thì tool không tự lấy proxy khác trong kho, để tài khoản không nhảy sang nước khác.
+- `/api/state` không trả user và mật khẩu proxy. Hai proxy trùng `ip:port` thì hiện thêm 4 ký tự cuối của user để phân biệt.
 
 **Cửa sổ đăng nhập và Mở muse.ai** có dải tên tài khoản (`labelWindow` trong `muse.js`).
 
