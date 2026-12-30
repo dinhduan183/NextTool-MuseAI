@@ -1,6 +1,6 @@
 # ToolMuse (NextTool - Muse AI): tài liệu cho agent và chuyên gia
 
-Cập nhật 30/12/2026, nhánh `tam/xu-ly-loi-muse` (sau v2.1.0). Cách cài và cách dùng: xem `README.md`.
+Cập nhật 30/12/2026, v2.2.0. Cách cài và cách dùng: xem `README.md`.
 
 ## 1. Mục đích
 
