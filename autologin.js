@@ -10,7 +10,7 @@ const ENABLED = true;
 
 const crypto = require('crypto');
 const { chromium } = require('playwright');
-const { MUSE_URL, INPUT_SEL, USER_AGENT } = require('./muse');
+const { MUSE_URL, INPUT_SEL, USER_AGENT, labelWindow } = require('./muse');
 
 // Đọc mã OTP mới nhất trên trang lấy mã (VD otp.haiproxy.top/read?...). Trang dựng bằng JS nên phải mở bằng trình duyệt.
 // Trả về { code, stamp } — stamp là dòng "Use code … · giờ" để biết mã đã đổi chưa.
@@ -69,13 +69,14 @@ async function isCheckpoint(page) {
 // Trang hộp thư tạm tool không đọc mã được → bỏ qua link, chỉ đăng nhập bằng mật khẩu.
 const UNREADABLE_OTP = /^https?:\/\/([^/]+\.)?tempmail\.plus(\/|$)/i;
 
-async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 5 * 60000, slot = 0, slots = 1, ctl = {} }) {
+async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 5 * 60000, slot = 0, slots = 1, ctl = {}, who }) {
   if (UNREADABLE_OTP.test(otpUrl || '')) otpUrl = '';
   const b = await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] });
   ctl.browser = b; // để người dùng dừng / bỏ qua giữa chừng
   try {
     if (ctl.cancelled) throw new Error('Đã dừng đăng nhập');
     const ctx = await b.newContext({ viewport: null, locale: 'vi-VN', userAgent: USER_AGENT });
+    await labelWindow(ctx, who, 'login');
     const page = await ctx.newPage();
     await placeWindow(page, slot, slots).catch(() => {});
     const closed = () => !b.isConnected() || page.isClosed();
@@ -280,7 +281,7 @@ function install(app, deps) {
       running.set(acc.id, { ctl, slot });
       busy.add(acc.id);
       acc.status = 'login'; acc.lastError = null; acc.loginMsg = 'Đang mở trình duyệt…';
-      autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; }, slot, slots: Math.max(getParallel(), slot + 1), ctl })
+      autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; }, slot, slots: Math.max(getParallel(), slot + 1), ctl, who: deps.who(acc) })
         .then(async (cookie) => {
           acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null; clearStrikes(acc);
           await dropSession(acc);
@@ -328,6 +329,7 @@ function install(app, deps) {
     failed = failed.filter((f) => { const again = list.some((a) => a.id === f.id); if (again) total--; return !again; });
     list.forEach((acc) => {
       waiting.push({ acc, prev: { status: acc.status, lastError: acc.lastError } });
+      acc.was = acc.status; // trong lúc đăng nhập, giao diện vẫn xếp tài khoản theo trạng thái cũ
       acc.status = 'login'; acc.loginMsg = 'Đang chờ tới lượt…';
     });
     total += list.length;

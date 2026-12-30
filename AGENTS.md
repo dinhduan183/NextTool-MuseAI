@@ -47,7 +47,7 @@ Dữ liệu lưu bằng file JSON trong `data/`, không có database. Nhật ký
 
 **Vì sao đọc giao diện mà không gọi API:** Muse gửi chat qua WebSocket mã hoá. Vì vậy tool phụ thuộc vào chữ và cấu trúc trang Muse; Muse đổi giao diện hoặc câu chữ là có thể hỏng.
 
-**Tool không có mã để nối video với prompt.** Tool chỉ dựa vào vị trí: video cuối cùng nằm sau tin nhắn vừa gửi được coi là kết quả của prompt đó.
+**Tool không có mã để nối video với prompt.** Tool chỉ dựa vào vị trí: video cuối cùng nằm sau tin nhắn vừa gửi được coi là kết quả của prompt đó. Khi không chắc, tool vẫn lưu nhưng gắn **Cần xem lại** (`job.review`) để người dùng quyết định.
 
 ## 5. Phân loại lỗi (đã chốt với chủ dự án)
 
@@ -55,7 +55,7 @@ Số phút và số lần dưới đây là mặc định. Mục có tên trong 
 
 | # | Tình huống | Xử lý |
 |---|---|---|
-| 1 | Mất mạng, Muse sập | Prompt về hàng chờ, không tính lỗi. **Tạm dừng hàng chờ**, chỉ chạy lại khi người dùng bấm Chạy tiếp; còn lỗi thì dừng tiếp |
+| 1 | Mất mạng, Muse sập | Khi đang tạo, tool dò mạng mỗi phút, mất 2 lần liền thì dừng. Prompt lỗi về hàng chờ, không tính lỗi; prompt đang chờ vẫn chờ tiếp. **Tạm dừng hàng chờ**, chỉ chạy lại khi người dùng bấm Chạy tiếp; còn lỗi thì dừng tiếp |
 | 2 | Ổ đĩa còn dưới 1 GB, không ghi được file | Như dòng 1 |
 | 3 | Hết lượt tuần | Prompt sang tài khoản khác. Tài khoản nghỉ tới ngày reset, thấy % đã dùng giảm mới bật lại |
 | 4 | Không hỗ trợ vùng | Prompt sang tài khoản khác. Tự Đặt lại Muse 1 lần; vẫn lỗi vùng thì khoá tới khi người dùng xử lý |
@@ -67,7 +67,19 @@ Số phút và số lần dưới đây là mặc định. Mục có tên trong 
 
 Với dòng 8 và 9, prompt đã lỗi ở 3 tài khoản đang chạy tốt thì kết luận lỗi do prompt và xoá các lỗi nó gây ra cho tài khoản.
 
-Các hàm chính trong `server.js`: `runJob`, `tick`, `reopen` (mở lại tài khoản hết giờ nghỉ), `restBusy`, `holdQueue`, `resumeQueue`, `warnAcc`. Trong `reply.js`: `readBusy` tách dòng 6 với 7, `readReply` nhận ra dòng 3, 4, 5.
+**Video tới trễ.** Prompt đã gửi mà tool bỏ ngang (bấm Dừng, bỏ qua, hết giờ, mất mạng, tắt tool) được nhớ trong `acc.late` 2 tiếng, và tài khoản nghỉ `busyRestMin` phút. Video bị gắn **Cần xem lại** khi Muse nhắc tới video khác (`readOthers`), khi nhiều video hiện ra cùng lúc, hoặc khi tài khoản còn video dở mà video mới tới trước 45 giây.
+
+**Đặt lại Muse** (`reset`, `waitReady` trong `muse.js`; `runReset`, `pumpDue`, `canAutoReset` trong `server.js`). Chỉ bấm xác nhận đúng 1 lần. Sau đó tải lại trang, chờ Muse kết nối và đứng yên 10 giây (tối đa 3 phút) mới báo xong. Không thấy Muse xác nhận thì so lịch sử chat trước và sau để kết luận. Đặt lại xong tài khoản nghỉ 1 phút. Tài khoản lỗi vùng còn video dở thì chờ hết giờ nghỉ mới tự đặt lại (`acc.resetDue`). `acc.autoResetAt` chặn tự đặt lại lần hai khi chưa tạo được gì.
+
+**Mất đăng nhập** chỉ được kết luận khi thấy màn hình đăng nhập của Muse (`waitChat`). Trang chậm thì mở lại 1 lần rồi báo lỗi thường.
+
+**Tự lưu cookie** (`keepCookies` trong `muse.js`). Muse có lúc đổi cookie đăng nhập trong khi dùng. Khi mở trang, xong prompt và đóng trang, tool lưu lại cookie nếu cookie `hatch_*` đã đổi hoặc được gia hạn. Không lưu khi trang không ở ô chat, hoặc khi cookie của tài khoản vừa được thay từ nơi khác.
+
+**Nhóm tài khoản trên giao diện** (`accGroupOf`): Hoạt động, Đang nghỉ, Cần bạn xử lý, Đã tắt. Kiểm tra hay đăng nhập không làm đổi nhóm, chỉ kết quả mới đổi. Thẻ luôn xếp theo số thứ tự.
+
+**Cửa sổ đăng nhập và Mở muse.ai** có dải tên tài khoản (`labelWindow` trong `muse.js`).
+
+Các hàm chính trong `server.js`: `runJob`, `tick`, `reopen` (mở lại tài khoản hết giờ nghỉ), `restBusy`, `noteLate`, `watchNet`, `holdQueue`, `resumeQueue`, `warnAcc`. Trong `reply.js`: `readBusy` tách dòng 6 với 7, `readReply` nhận ra dòng 3, 4, 5.
 
 **Số liệu thật tối 29–30/12/2026** (trước khi có logic này): 39 lượt quá tải, gồm 33 lượt Muse dừng hẳn và 6 lượt Muse tự thử lại. Bình thường video xong sau 1–4 phút, còn thông báo quá tải thường tới sau 5–6 phút. Mọi prompt bị quá tải cuối cùng đều ra video.
 
@@ -75,11 +87,11 @@ Các hàm chính trong `server.js`: `runJob`, `tick`, `reopen` (mở lại tài 
 
 Dòng 1, 2, 6, 7, 8, 9 vừa được sửa hoặc viết mới. Đã thử bằng Muse giả lập, **chưa chạy với Muse thật**.
 
-1. **Có thể lưu nhầm video.** Đã có 2 video bị lưu vào sai prompt: video của prompt trước tới trễ, đúng lúc tài khoản đang làm prompt sau. Cho tài khoản nghỉ 10 phút chỉ làm giảm khả năng này; video trễ hơn 10 phút vẫn có thể bị nhầm.
+1. **Có thể lưu nhầm video.** Đã có 2 video bị lưu vào sai prompt: video của prompt trước tới trễ, đúng lúc tài khoản đang làm prompt sau. Giờ tool cho tài khoản nghỉ và gắn Cần xem lại, nhưng đây là phỏng đoán theo câu chữ và thời gian: vẫn có thể sót hoặc báo thừa.
 2. **Video tới sau khi tool đã bỏ qua thì không được tải về.** Prompt được làm lại ở tài khoản khác, có thể tốn hạn mức 2 lần. Mất mạng giữa chừng cũng vậy.
 3. **Chưa biết** nút "Thử tạo lại" thành công bao nhiêu phần trăm và Muse có trừ thêm hạn mức không.
-4. **Đặt lại Muse hay lỗi** (`openReset`, `reset` trong `muse.js`; `runReset`, `canAutoReset` trong `server.js`). Chủ dự án muốn xử lý sau khi các phần khác ổn.
-5. **Mất mạng phát hiện chậm.** Tool chỉ dò mạng khi có prompt báo lỗi, nên mất mạng lúc đang chờ video có thể tới hết giờ chờ mới biết.
+4. **Đặt lại Muse** đã chạy thật thành công 1 lần (30/12/2026, khoảng 32 giây). Chưa biết prompt đầu tiên sau đặt lại có chạy ổn không (Muse mở đầu bằng câu hỏi tên), và chưa có dữ liệu cho thấy đặt lại chữa được lỗi vùng.
+5. **Đăng nhập tay nhầm tài khoản.** Tool không đối chiếu email, nên cookie có thể lưu vào sai thẻ; hiện chỉ có dải tên trên cửa sổ để tránh nhầm.
 6. **Nhận diện lỗi bằng cụm từ** (regex trong `reply.js`), Muse đổi cách nói là có thể phân loại sai.
 
 ## 7. Câu hỏi cần góp ý

@@ -18,15 +18,22 @@ const REFUSE = /(chưa|không) tạo (được|xong)|(chưa|không) render đư�
 // Muse báo hệ thống quá tải. Sau đó Muse hoặc tự gửi lại yêu cầu (chờ tiếp sẽ có video), hoặc dừng hẳn và hỏi có muốn thử lại không.
 const BUSY = /hệ thống[^.!?]{0,40}(quá tải|đang bận)|(system|service|server|generator)[^.!?]{0,40}(overloaded|busy|at capacity)|overloaded|high demand/i;
 const RESENT = /(đã|đang)( tự)?( được)? (gửi lại|thử lại|tạo lại)|mình sẽ (tự )?thử lại|(i'?ve|i have|i'?m|i am|been|being)( \w+)? (resubmitted|resent|retrying|retried)/gi;
-const GAVE_UP = /thử lại sau|(muốn|có thể)[^.!?]{0,40}(thử|tạo) lại|thử tạo lại (video|ảnh)|(want|like) (me )?to (try|retry)|try again/gi;
+const GAVE_UP = /thử lại sau|(gửi|thử|tạo) lại[^.!?]{0,30} nhưng[^.!?]{0,40}(không|chưa|vẫn)|(muốn|có thể)[^.!?]{0,40}(thử|tạo) lại|thử tạo lại (video|ảnh)|(want|like) (me )?to (try|retry)|try again/gi;
+// "Nếu lần này vẫn lỗi, bạn có thể thử lại sau": mới là giả định, Muse chưa dừng.
+const IF_FAIL = /nếu[^.!?]{0,40}(vẫn|lại|tiếp tục)[^.!?]{0,20}(lỗi|không|chưa|quá tải)[^.!?]*/gi;
 const lastAt = (t, re) => [...t.matchAll(re)].reduce((_, m) => m.index, -1);
-// → null (không quá tải) hoặc { resent: số lần Muse báo đã gửi lại, waiting: Muse còn đang tự tạo lại }. Câu nói sau cùng quyết định.
+// → null (không quá tải) hoặc { resent: số lần Muse báo đã gửi lại, waiting: Muse còn đang tự tạo lại, stopped: Muse đã dừng hẳn }. Câu nói sau cùng quyết định.
 function readBusy(raw) {
-  const t = String(raw || '').replace(/\s+/g, ' ');
+  const t = String(raw || '').replace(/\s+/g, ' ').replace(IF_FAIL, '');
   if (!BUSY.test(t)) return null;
-  const at = lastAt(t, RESENT);
-  return { resent: [...t.matchAll(RESENT)].length, waiting: at >= 0 && at > lastAt(t, GAVE_UP) };
+  const at = lastAt(t, RESENT), end = lastAt(t, GAVE_UP);
+  return { resent: [...t.matchAll(RESENT)].length, waiting: at >= 0 && at > end, stopped: end >= 0 && end > at };
 }
+
+// Muse nhắc tới video khác còn dở trong cùng khung chat ("Hai video trước vẫn đang được tạo lại, mình sẽ gửi từng video…")
+// → video vừa hiện ra có thể không phải của prompt này.
+const OTHERS = /(video|clip)( [^.!?]{0,60})? trước( đó| đây)?[^.!?]{0,30}(vẫn|đang|đã|cũng|chưa)|từng video|(video|clip) còn lại|(previous|earlier|other|remaining) (video|clip)s?|each video/i;
+const readOthers = (raw) => OTHERS.test(String(raw || '').replace(/\s+/g, ' '));
 
 // → { kind: 'limit' | 'region' | 'content' | 'other', text } hoặc null nếu Muse không từ chối (đang tạo, nói chuyện…).
 function readReply(raw) {
@@ -40,4 +47,4 @@ function readReply(raw) {
   }
   return null;
 }
-module.exports = { readReply, readBusy, stripProgress };
+module.exports = { readReply, readBusy, readOthers, stripProgress };

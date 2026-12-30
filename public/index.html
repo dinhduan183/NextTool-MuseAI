@@ -118,6 +118,7 @@
   .fcast.short { background:var(--warn-soft); color:#7a5200; }
   .add-kind { margin:4px 0 12px; }
   .acc-st { display:flex; align-items:center; gap:8px; font-weight:600; font-size:14px; padding:7px 10px; border-radius:8px; }
+  .rv { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:6px 10px; background:var(--warn-soft); color:var(--warn); font-size:12px; } .rv span { flex:1 1 130px; }
   .k-ok { background:var(--ok-soft); color:var(--ok); } .k-run { background:var(--acc-soft); color:var(--acc); } .k-login { background:var(--warn-soft); color:var(--warn); }
   .k-wait, .k-off { background:var(--gray-soft); color:#55544e; } .k-check { background:var(--err-soft); color:var(--err); }
   .acc-txt { font-size:12.5px; line-height:1.45; color:var(--mut); flex:1; overflow-wrap:anywhere; }
@@ -127,7 +128,7 @@
   .acc-menu { position:absolute; right:10px; bottom:44px; z-index:8; min-width:210px; padding:5px; background:#fff; border:1px solid var(--line2); border-radius:10px; box-shadow:0 8px 28px rgba(0,0,0,.16); display:flex; flex-direction:column; }
   .acc-menu button { border:none; background:none; text-align:left; padding:7px 10px; border-radius:7px; } .acc-menu button:hover:not(:disabled) { background:var(--gray-soft); }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
-  .dot.k-all { display:none; } .dot.k-ready { background:var(--ok); } .dot.k-run { background:var(--acc); } .dot.k-login { background:#e0a01c; } .dot.k-wait { background:#a5a49b; } .dot.k-check { background:var(--err); } .dot.k-off { background:#d6d5cf; }
+  .dot.k-all { display:none; } .dot.k-active { background:var(--ok); } .dot.k-rest { background:#a5a49b; } .dot.k-todo { background:var(--err); } .dot.k-off { background:#d6d5cf; }
   .acc { border:1px solid var(--line); border-radius:10px; padding:11px 12px; margin-bottom:10px; background:#fff; }
   .acc-top { display:flex; align-items:center; gap:8px; }
   .acc-sel { width:16px; height:16px; margin:0; flex:none; cursor:pointer; accent-color:var(--acc); }
@@ -404,6 +405,7 @@
     <div class="noacc lim-note" hidden></div><div class="noacc acc-note" hidden></div>
     <div class="login-bar" id="resetBar" hidden></div>
     <div class="login-bar" id="loginBar" hidden></div>
+    <div class="login-bar" id="winBar" hidden></div>
     <div class="acc-tools" id="accTools" hidden>
       <div class="tabs" id="accTabs"></div>
       <input type="search" id="accFind" placeholder="Tìm tên, email, nhóm…" aria-label="Tìm tài khoản" oninput="renderAccs()">
@@ -559,6 +561,16 @@ function toast(msg, err) {
 // on = công tắc bật; key dùng cho bộ lọc: ready | run | login | wait | check | off
 const isOn = (a) => a.enabled && !a.block && a.status !== 'invalid' && a.status !== 'exhausted';
 const canAuto = (a) => state.autoLogin && a.email && (a.hasPass || a.hasOtp);
+// Nhóm của tài khoản: active | rest | todo | off. Chỉ đổi khi có kết quả: đang kiểm tra / đăng nhập thì giữ nhóm cũ.
+function accGroupOf(a) {
+  const b = a.block, s = ['login', 'checking'].includes(a.status) ? a.was : a.status;
+  if (!a.enabled) return 'off';
+  if (a.resetting && b && b.reason === 'region') return 'rest'; // tool đang tự xử lý
+  if (a.resetDue && b && b.reason === 'region' && !b.cookie) return 'rest';
+  if (s === 'invalid' || (b && (b.cookie || b.late || ['region', 'error'].includes(b.reason)))) return 'todo';
+  return b || s === 'exhausted' ? 'rest' : 'active';
+}
+const inGroup = (k) => state.accounts.filter((a) => accGroupOf(a) === k).length;
 function accInfo(a) {
   const b = a.block, on = isOn(a);
   if (a.resetting) return { key: 'run', on, cls: 'run', icon: '♻', label: a.resetting === 'run' ? 'Đang đặt lại Muse' : 'Chờ đặt lại Muse', text: esc(a.resetMsg || 'Đang chờ tới lượt…') };
@@ -566,13 +578,15 @@ function accInfo(a) {
   if (a.status === 'checking') return { key: 'run', on, cls: 'run', icon: '↻', label: 'Đang kiểm tra', text: 'Đang đọc hạn mức trên Muse…' };
   if (a.running && a.wait) return { key: 'run', on, cls: 'run', icon: '⏳', label: 'Muse đang thử lại', text: `Muse quá tải và đã tự gửi lại yêu cầu (lần ${a.wait.n}). Chờ video tới ${fmtDay(a.wait.until)}.` };
   if (a.running) return { key: 'run', on, cls: 'run', icon: '⏳', label: 'Đang tạo', text: 'Muse đang tạo video/ảnh cho tài khoản này.' };
+  if (!a.enabled) return { key: 'off', on: false, cls: 'off', icon: '⏻', label: 'Đã tắt', text: 'Tài khoản không nhận việc cho tới khi bạn bật lại.' };
   if (a.status === 'invalid' || (b && b.cookie)) {
     const why = a.lastError === 'Chưa đăng nhập' ? 'Tài khoản chưa đăng nhập lần nào.' : /cookie/i.test(a.lastError || '') ? 'Không vào được Muse, cookie có thể đã hết hạn.' : esc(a.lastError || 'Cookie đã hết hạn.');
     return { key: 'login', on: false, cls: 'login', icon: '🔑', label: 'Cần đăng nhập', text: `${/[.!?…]$/.test(why) ? why : why + '.'} ${canAuto(a) ? 'Bấm Kiểm tra, tool tự đăng nhập lại.' : 'Bấm Kiểm tra để mở cửa sổ đăng nhập.'}` };
   }
-  if (!a.enabled) return { key: 'off', on: false, cls: 'off', icon: '⏻', label: 'Tạm nghỉ', text: 'Tài khoản không nhận việc cho tới khi bạn bật lại.' };
+  if (b && b.reason === 'region' && a.resetDue) return { key: 'wait', on: false, cls: 'wait', icon: '♻', label: `Đặt lại Muse lúc ${fmtDay(a.resetDue).slice(0, 5)}`, text: 'Muse báo không hỗ trợ vùng. Tài khoản còn video tạo dở nên tool chờ hết giờ nghỉ mới tự đặt lại.' };
   if (b && b.reason === 'region') return { key: 'check', on: false, cls: 'check', icon: '⚠', label: 'Không hỗ trợ vùng', text: 'Muse báo không tạo được ở quốc gia/khu vực này. Bật lại để thử lần nữa.' };
   if (b && b.reason === 'error') return { key: 'check', on: false, cls: 'check', icon: '⚠', label: 'Cần kiểm tra', text: `Lỗi 3 prompt liên tiếp: ${esc(String(b.msg || '').split('\n')[0].slice(0, 140))}. Tự bật lại lúc ${fmtDay(b.until)}.` };
+  if (b && b.afterReset) return { key: 'wait', on: false, cls: 'wait', icon: '♻', label: 'Vừa đặt lại Muse', text: `Nghỉ tới ${fmtDay(b.until).slice(0, 5)} cho Muse ổn định rồi tự nhận prompt.` };
   if (b && b.reason === 'busy') return { key: 'wait', on: false, cls: 'wait', icon: '🕒', label: `${b.busyLate ? 'Chờ video trễ' : 'Muse quá tải'}, nghỉ tới ${fmtDay(b.until).slice(0, 5)}`, text: b.busyLate ? 'Muse có thể còn tạo dở một video. Tài khoản nghỉ để video tới trễ không bị lưu nhầm sang prompt khác.' : 'Muse báo quá tải ở 3 prompt liên tiếp. Tài khoản tự chạy lại, bạn không cần làm gì.' };
   if (b) {
     const why = b.reason === 'quota' ? `Đã dùng ${b.used}% hạn mức tuần, chạm mức tự tắt ${state.settings.usageLimit}%.` : b.week ? 'Muse báo hết lượt tạo video tuần này.' : 'Muse báo hết lượt tạo.';
@@ -619,10 +633,10 @@ function toggleFold(g) {
 }
 const accSel = new Set();
 let accFilter = 'all', accVisible = [], lastPick = null; // accVisible: id các thẻ đang hiện, đúng thứ tự trên màn hình
-const byKey = (k) => (a) => accInfo(a).key === k;
+const byGroup = (k) => (a) => accGroupOf(a) === k;
 const ACC_FILTERS = {
-  all: ['Tất cả', () => true], ready: ['Sẵn sàng', byKey('ready')], run: ['Đang chạy', byKey('run')], login: ['Cần đăng nhập', byKey('login')],
-  wait: ['Chờ bật lại', byKey('wait')], check: ['Cần kiểm tra', byKey('check')], off: ['Tạm nghỉ', byKey('off')],
+  all: ['Tất cả', () => true, ''], active: ['Hoạt động', byGroup('active'), 'Đang tạo hoặc sẵn sàng nhận prompt'], rest: ['Đang nghỉ', byGroup('rest'), 'Tool tự bật lại, bạn không cần làm gì'],
+  todo: ['Cần bạn xử lý', byGroup('todo'), 'Mất đăng nhập, lỗi liên tiếp hoặc không hỗ trợ vùng'], off: ['Đã tắt', byGroup('off'), 'Bạn đã tắt, tool không tự bật lại'],
 };
 let accMenu = null; // id thẻ đang mở bảng ⋯
 function toggleMenu(e, id) { e.stopPropagation(); accMenu = accMenu === id ? null : id; renderAccs(); }
@@ -655,7 +669,7 @@ function pickGroup(g, on) {
 // Kết quả của Kiểm tra: đọc hạn mức bao nhiêu, đăng nhập lại bao nhiêu, ai phải tự đăng nhập.
 const manualText = (m) => (m && m.length ? `${m.length} tài khoản cần tự đăng nhập vì chưa lưu mật khẩu: ${m.slice(0, 3).join(', ')}${m.length > 3 ? '…' : ''}` : '');
 function checkToast(r) {
-  const t = [r.count && `Đang cập nhật hạn mức ${r.count} tài khoản`, r.login && `Đang đăng nhập lại ${r.login} tài khoản`, manualText(r.manual), r.skipped && `bỏ qua ${r.skipped} đang bận`, r.off && `bỏ qua ${r.off} đang tạm nghỉ`].filter(Boolean);
+  const t = [r.count && `Đang cập nhật hạn mức ${r.count} tài khoản`, r.login && `Đang đăng nhập lại ${r.login} tài khoản`, manualText(r.manual), r.skipped && `bỏ qua ${r.skipped} đang bận`, r.off && `bỏ qua ${r.off} đã tắt`].filter(Boolean);
   toast(t.join(' · ') || 'Không có tài khoản nào để kiểm tra', !r.count && !r.login);
 }
 async function checkAcc(id) {
@@ -665,17 +679,9 @@ async function checkAcc(id) {
     refresh(true);
   } catch (e) { toast(e.message, true); }
 }
-// "5 sẵn sàng · 3 cần đăng nhập · 12 chờ bật lại, sớm nhất 02/01"
+// "5 hoạt động (2 đang tạo) · 12 đang nghỉ, sớm nhất 02/01 · 3 cần bạn xử lý"
 const nextReset = () => state.accounts.filter((a) => accInfo(a).key === 'wait').map((a) => (a.block ? a.block.until : a.resetOn)).filter(Boolean).sort((x, y) => x - y)[0];
-// Thứ tự hiện thẻ: đang bật trước, đúng thứ tự nhận prompt (reset sớm nhất chạy trước); rồi tới đang tắt, reset sớm nhất lên đầu.
 const isStale = (a) => !!(a.usage && a.resetOn && a.resetOn < Date.now() && a.usage.checkedAt < a.resetOn); // % cũ, Muse đã reset
-const backAt = (a) => (a.block && a.block.until) || a.resetOn || Infinity;
-function accOrder(x, y) {
-  const on = isOn(x);
-  if (on !== isOn(y)) return on ? -1 : 1;
-  const p = on ? x.nextReset || Infinity : backAt(x), q = on ? y.nextReset || Infinity : backAt(y);
-  return p === q ? 0 : p < q ? -1 : 1;
-}
 // Dự báo: hạn mức tuần còn lại đủ cho bao nhiêu video, thiếu thì khi nào có thêm. extra = { khoá chi phí, số lượng } sắp tạo.
 function forecast(extra) {
   const need = { ...state.stats.need }, cost = state.costs || {}, lim = (state.limitSeen && state.limitSeen.pct) || (!state.settings.usageAuto && state.settings.usageLimit) || 60; // Muse từ chối sớm hơn mức đặt thì tính theo mức thật
@@ -707,9 +713,8 @@ function forecastText(f) {
 }
 const forecastTip = () => (state.limitSeen ? `Tính tới ${state.limitSeen.pct}% vì gần đây Muse từ chối ở mức này. ` : '') + 'Ước tính: ' + Object.entries(state.costs || {}).map(([k, c]) => `1 ${k.startsWith('image') ? 'ảnh' : `video ${k.split(':')[1]} giây`} tốn khoảng ${c.pct.toFixed(1)}% hạn mức tuần (${c.n ? `đo từ ${c.n} lượt gần đây` : 'số liệu ban đầu'})`).join('; ');
 function accSummary() {
-  const c = {}, next = nextReset();
-  state.accounts.forEach((a) => { const k = accInfo(a).key; c[k] = (c[k] || 0) + 1; });
-  return [c.ready && `${c.ready} sẵn sàng`, c.run && `${c.run} đang chạy`, c.login && `${c.login} cần đăng nhập`, c.check && `${c.check} cần kiểm tra`, c.wait && `${c.wait} chờ bật lại${next ? `, sớm nhất ${fmtDay(next)}` : ''}`, c.off && `${c.off} tạm nghỉ`].filter(Boolean).join(' · ');
+  const next = nextReset(), run = state.accounts.filter((a) => a.running).length, [act, rest, todo, off] = ['active', 'rest', 'todo', 'off'].map(inGroup);
+  return [act && `${act} hoạt động${run ? ` (${run} đang tạo)` : ''}`, rest && `${rest} đang nghỉ${next ? `, sớm nhất ${fmtDay(next)}` : ''}`, todo && `${todo} cần bạn xử lý`, off && `${off} đã tắt`].filter(Boolean).join(' · ');
 }
 // Không còn tài khoản nào chạy được: nói rõ vì sao và khi nào chạy tiếp.
 function noAccWhy() {
@@ -719,8 +724,8 @@ function noAccWhy() {
   if (on.some((a) => a.status === 'login')) return 'Đang đăng nhập tài khoản, xong sẽ chạy tiếp';
   const next = nextReset(), soon = on.some((a) => a.block && (a.block.since || a.block.retry));
   const at = !next ? 'tool tự kiểm tra lại' : soon ? `kiểm tra lại lúc ${fmtDay(next)}` : `chạy tiếp vào ${fmtDay(next)}`;
-  if (c('wait') === on.length) return `Tất cả đang chờ bật lại, ${at}`;
-  const parts = [c('login') && `${c('login')} cần đăng nhập`, c('check') && `${c('check')} cần kiểm tra`, c('wait') && `${c('wait')} chờ bật lại, ${at}`].filter(Boolean);
+  if (c('wait') === on.length) return `Tất cả đang nghỉ, ${at}`;
+  const parts = [c('login') && `${c('login')} cần đăng nhập`, c('check') && `${c('check')} cần kiểm tra`, c('wait') && `${c('wait')} đang nghỉ, ${at}`].filter(Boolean);
   return 'Không còn tài khoản chạy được: ' + parts.join(' · ');
 }
 const ACT_TEXT = { enable: 'Đã bật', disable: 'Đã tắt', group: 'Đã chuyển nhóm', reset: 'Đang đặt lại Muse của' };
@@ -751,6 +756,12 @@ async function stopLogin() {
   if (L && (await askConfirm('Dừng đăng nhập?', `Đóng ${L.running} cửa sổ đang mở và bỏ ${L.waiting} tài khoản đang chờ. Tài khoản đã đăng nhập xong vẫn giữ nguyên.`, 'Dừng hẳn'))) loginCtl('stop');
 }
 const setParallel = (n) => post('/api/settings', { loginParallel: n }).then(refresh);
+// Cửa sổ muse.ai đang mở: của tài khoản nào, bấm để đưa lên trước.
+function renderWins() {
+  const W = state.windows || [], el = $('winBar');
+  el.hidden = !W.length;
+  el.innerHTML = W.length ? `<div class="login-row"><b>🪟 Cửa sổ đang mở</b>${W.map((w) => `<button class="sm" title="Đưa cửa sổ này lên trước" onclick="post('/api/windows/${w.key}/show')">${w.kind === 'login' ? '🔑' : '🌐'} ${w.no ? `<b>#${w.no}</b> ` : ''}${esc(w.name)}</button>`).join('')}</div>` : '';
+}
 function renderLogin() {
   const L = state.login, el = $('loginBar');
   el.hidden = !L;
@@ -787,12 +798,13 @@ function renderAccs() {
   $('resetBar').hidden = !(rr + rw);
   $('resetBar').innerHTML = rr + rw ? `<div class="login-row"><b>♻ Đang đặt lại Muse</b><span class="chip run">${rr} đang làm · ${rw} chờ</span><span class="sp"></span>${rw ? `<button class="sm" onclick="cancelResets()">Bỏ ${rw} tài khoản đang chờ</button>` : ''}</div>` : '';
   renderLogin();
+  renderWins();
   $('accTools').hidden = !state.accounts.length;
   const find = $('accFind').value.trim().toLowerCase();
-  const seen = state.accounts.filter((a) => ACC_FILTERS[accFilter][1](a) && (!find || [a.name, a.email, a.group].some((x) => (x || '').toLowerCase().includes(find)))).sort(accOrder);
-  $('accTabs').innerHTML = Object.entries(ACC_FILTERS).map(([k, [name, ok]]) => {
+  const seen = state.accounts.filter((a) => ACC_FILTERS[accFilter][1](a) && (!find || [a.name, a.email, a.group].some((x) => (x || '').toLowerCase().includes(find)))); // luôn theo số thứ tự, trạng thái đổi thì thẻ vẫn đứng yên
+  $('accTabs').innerHTML = Object.entries(ACC_FILTERS).map(([k, [name, ok, tip]]) => {
     const n = state.accounts.filter(ok).length;
-    return n || k === 'all' || k === accFilter ? `<button class="${k === accFilter ? 'on' : ''}" onclick="setAccFilter('${k}')" title="${name}"><i class="dot k-${k}"></i>${name}<span class="n">${n}</span></button>` : '';
+    return `<button class="${k === accFilter ? 'on' : ''}" onclick="setAccFilter('${k}')" title="${tip}"><i class="dot k-${k}"></i>${name}<span class="n">${n}</span></button>`;
   }).join('');
   $('accSum').textContent = accSummary() || 'Mỗi tài khoản chạy 1 video một lúc, nhiều tài khoản chạy song song.';
   if (!state.accounts.length) {
@@ -859,7 +871,7 @@ function accCard(a, n) {
   const note = a.resetErr && i.key !== 'login' ? `<div class="acc-err">⚠ Đặt lại Muse lỗi: ${esc(a.resetErr)}</div>` : '';
   return `<div class="acc ${i.on ? 'is-on' : 'is-off'} ${accSel.has(a.id) ? 'picked' : ''}" onclick="cardClick(event,'${a.id}')" onmousedown="if(event.shiftKey)event.preventDefault()">
     <div class="acc-top"><input type="checkbox" class="acc-sel" aria-label="Chọn ${esc(a.name)}" ${accSel.has(a.id) ? 'checked' : ''} onclick="event.stopPropagation();pickAcc('${a.id}',this.checked,event.shiftKey)"><span class="acc-no" title="Số thứ tự">${n}</span><span class="acc-name" title="${esc(a.name)}">${esc(a.name)}</span>
-      ${rest ? '<span class="rest">Tạm nghỉ</span>' : ''}<label class="switch" title="${tip}"><input type="checkbox" aria-label="Bật tài khoản" ${i.on ? 'checked' : ''} ${a.status === 'login' || a.resetting ? 'disabled' : ''} onchange="setOn('${a.id}',this.checked)"><span></span></label></div>
+      ${rest ? '<span class="rest">Đã tắt</span>' : ''}<label class="switch" title="${tip}"><input type="checkbox" aria-label="Bật tài khoản" ${i.on ? 'checked' : ''} ${a.status === 'login' || a.resetting ? 'disabled' : ''} onchange="setOn('${a.id}',this.checked)"><span></span></label></div>
     ${rest ? '' : `<div class="acc-st k-${i.cls}"><span>${i.icon}</span>${i.label}</div>
     <div class="acc-txt" title="${esc((a.block && a.block.msg) || a.lastError || '')}">${i.text}</div>`}${note}
     ${quota}
@@ -1387,6 +1399,7 @@ const JCLS = { queued: 'new', running: 'busy', done: 'ok', error: 'invalid' };
 function renderTabs(k) {
   const c = state.view[k].counts;
   const tabs = [['all', 'Tất cả', c.all], ['active', 'Đang xử lý', c.active], ['done', 'Hoàn thành', c.done], ['error', 'Lỗi', c.error]];
+  if (c.review || filters[k] === 'review') tabs.push(['review', '⚠ Cần xem lại', c.review]);
   E(k, 'tabs').innerHTML = tabs.map(([f, l, n]) => `<button class="${filters[k] === f ? 'on' : ''}" onclick="filters.${k}='${f}';shown.${k}=PAGE;renderTabs('${k}');refresh(true)">${l}<span class="n">${n}</span></button>`).join('');
   E(k, 'retryErrBtn').hidden = !c.error;
 }
@@ -1464,6 +1477,7 @@ function togglePause() {
     refresh(true);
   });
 }
+const reviewed = (id) => post(`/api/jobs/${id}/reviewed`).then(() => refresh(true));
 const waitJob = (id) => post(`/api/jobs/${id}/wait`).then((r) => { if (r) toast(`Chờ tới ${fmtDay(r.until).slice(0, 5)}`); refresh(true); });
 async function skipJob(id) {
   if (!(await askConfirm('Bỏ qua lượt này?', `Prompt chuyển cho tài khoản khác tạo lại. Tài khoản này nghỉ ${state.settings.busyRestMin} phút để video tới trễ không bị lưu nhầm; video đó chỉ còn trong khung chat Muse.`))) return;
@@ -1483,7 +1497,7 @@ function waitWhy() {
   if (!state.accounts.some(isOn)) return '⚠ ' + noAccWhy();
   return '🕒 Đang chờ tài khoản rảnh';
 }
-function jobSig(j, pos) { return [j.status === 'queued' ? waitWhy() : '', j.status, j.nlog, j.accountName, j.error, j.file, j.wait ? j.wait.until : 0, pos].join('|'); }
+function jobSig(j, pos) { return [j.status === 'queued' ? waitWhy() : '', j.status, j.nlog, j.accountName, j.error, j.file, !!j.review, j.wait ? j.wait.until : 0, pos].join('|'); }
 const ICON = {
   stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
   del: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>',
@@ -1528,7 +1542,8 @@ function jobHTML(j, pos) {
   else if (j.stopped) media = `<div class="media e">${top}<div class="st">⏹ Đã dừng<div class="small">Bấm Thử lại để chạy lại</div></div>${bot}</div>`;
   else media = `<div class="media e">${top}<div class="st">⚠️ Không tạo được ${name}<div class="err-msg">${esc(j.error || '')}</div><button class="sm" onclick="editRetry('${j.id}')">✏️ Sửa &amp; thử lại</button></div>${bot}</div>`;
   const [rw, rh] = RSHAPE[j.ratio] || [14, 14];
-  return `<div class="job" data-id="${j.id}">${media}
+  const rv = j.status === 'done' && j.review ? `<div class="rv" title="${esc(j.review.why + (j.review.maybe.length ? '. Prompt còn dở của tài khoản: ' + j.review.maybe.join(' | ') : ''))}"><span>⚠ Cần xem lại: có thể là video của prompt khác</span><button class="sm" onclick="reviewed('${j.id}')">Đúng rồi</button><button class="sm" onclick="retry('${j.id}')">Tạo lại</button></div>` : '';
+  return `<div class="job" data-id="${j.id}">${media}${rv}
     <div class="jfoot">
       <span class="jno" title="Prompt số ${jno(j)} trong lượt tạo${j.copy ? ` · bản ${j.copy}` : ''}">#${jno(j)}${j.copy ? `<small>.${j.copy}</small>` : ''}</span>
       <span class="it" data-rbox="${j.id}"><span class="ratio-ic" style="width:${rw}px;height:${rh}px"></span><b>${esc(j.ratio || 'Tự động')}</b><span class="res" data-res="${j.id}"></span></span>
@@ -1721,7 +1736,7 @@ function renderBadges() {
   nb.textContent = state.accounts.length ? `${ready}/${state.accounts.length}` : '';
   nb.className = 'badge';
   // Số đỏ: tài khoản bị lỗi cần kiểm tra (cookie lỗi).
-  const nErr = state.accounts.filter((a) => ['login', 'check'].includes(accInfo(a).key) && a.status !== 'login').length;
+  const nErr = inGroup('todo');
   $('nb-accerr').textContent = nErr; $('nb-accerr').hidden = !nErr;
   $('nb-accerr').title = nErr ? `${nErr} tài khoản cần bạn xử lý (đăng nhập lại hoặc kiểm tra)` : '';
   $('dataNote').hidden = !state.dataNote; $('dataNote').textContent = state.dataNote ? '⚠ ' + state.dataNote : '';

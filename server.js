@@ -10,7 +10,7 @@ const IS_MAC = process.platform === 'darwin';
 const { readReply, readBusy } = require('./reply');
 const { resetTime } = require('./quota');
 const { writeSafe, backupDaily, loadAccounts } = require('./store');
-const { MuseSession, museReachable, parseCookies, shutdown, loginInteractive, openAccountBrowser } = require('./muse');
+const { MuseSession, museReachable, pagePing, listWindows, showWindow, parseCookies, shutdown, loginInteractive, openAccountBrowser } = require('./muse');
 
 const PORT = process.env.PORT || 3456;
 const ROOT = __dirname;
@@ -114,6 +114,18 @@ function restBusy(acc, late) {
   acc.status = 'limited';
   acc.busyRow = 0;
 }
+// Prompt đã gửi sang Muse mà tool bỏ ngang (dừng, bỏ qua, hết giờ, mất mạng, tắt tool): nhớ lại, vì video có thể tới trễ
+// lúc tài khoản đang làm prompt khác.
+const LATE_KEEP = 2 * 60 * 60 * 1000;
+const FAST_VIDEO = 45 * 1000; // Muse cần 1–4 phút; đang còn video dở mà có video sớm hơn mức này thì đáng nghi
+const owed = (acc) => (acc.late || []).filter((x) => Date.now() - x.at < LATE_KEEP);
+// Lúc hết giờ nghỉ chờ video trễ của tài khoản (ms), 0 = không còn chờ.
+const lateUntil = (acc) => { const t = Math.max(0, ...owed(acc).map((x) => (x.off || x.at) + settings.busyRestMin * 60000)); return t > Date.now() ? t : 0; };
+function noteLate(acc, job) {
+  if (!job.sentAt) return false;
+  acc.late = [...owed(acc).filter((x) => x.id !== job.id), { id: job.id, prompt: job.prompt.slice(0, 160), at: job.sentAt, off: Date.now() }].slice(-10);
+  return true;
+}
 // Mất đăng nhập hoặc lỗi lạ: báo ngay cho người dùng kiểm tra (dải cảnh báo trong tool + thông báo hệ thống), không đợi đủ 3 lần.
 function warnAcc(acc, msg) {
   const login = /cookie/i.test(msg);
@@ -125,6 +137,7 @@ function unblock(acc, keep) {
   if (!keep) clearStrikes(acc);
   delete acc.busyRow;
   delete acc.autoResetAt;
+  delete acc.resetDue;
   delete acc.resetErr;
   delete acc.block;
   acc.status = acc.usage ? (acc.usage.exhausted ? 'exhausted' : 'ok') : 'new';
@@ -157,7 +170,13 @@ let history = Object.assign({ video: [], image: [] }, load(HIST_FILE, {}));
 jobs.forEach((j) => {
   if (!j.kind) j.kind = 'video';
   if (!j.batch) j.batch = `old-${j.kind}-${Math.floor(j.createdAt / 60000)}`;
-  if (j.status === 'running') j.status = 'queued';
+  if (j.status === 'running') {
+    // Tool bị tắt khi Muse đang tạo dở → tài khoản nghỉ ít phút rồi mới nhận prompt mới.
+    const a = accounts.find((x) => x.id === j.accountId);
+    if (a && Date.now() - (j.sentAt || 0) < LATE_KEEP && noteLate(a, j) && !a.block && !['invalid', 'login', 'exhausted'].includes(a.status)) restBusy(a, true);
+    j.status = 'queued';
+  }
+  delete j.sentAt;
   delete j.wait; delete j.skipReq;
   (j.images || []).forEach((i) => { if (!i.file && i.path) i.file = path.basename(i.path); });
 });
@@ -345,8 +364,8 @@ let stopping = false; // đang tắt tool
 const busy = new Set(); // accountId đang chạy job hoặc đang kiểm tra
 
 const publicAcc = (a) => ({
-  id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, status: a.status, lastError: a.lastError,
-  resetting: resetting.get(a.id) || null, resetMsg: resetMsg.get(a.id) || null, resetErr: a.resetErr || null, resetAt: a.resetAt || null,
+  id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, status: a.status, was: a.was || null, lastError: a.lastError,
+  resetting: resetting.get(a.id) || null, resetMsg: resetMsg.get(a.id) || null, resetErr: a.resetErr || null, resetDue: a.resetDue || null, resetAt: a.resetAt || null,
   warn: a.warn || null, strikes: a.strikes || 0, done: a.done || 0, busy: busy.has(a.id), usage: a.usage || null,
   block: a.block ? { ...a.block, until: blockUntil(a.block), week: isWeekLimit(a.block), late: !!a.block.since && Date.now() - a.block.since > RESET_LATE } : null, resetSeenAt: a.resetSeenAt || null, nextReset: Number.isFinite(nextReset(a)) ? nextReset(a) : null, resetOn: resetTime(a.usage), over: !!a.quotaSkip, weekVideos: weekVideos(a).length, lastOkAt: a.lastOkAt || null,
   running: jobs.find((j) => j.status === 'running' && j.accountId === a.id)?.id || null, wait: jobs.find((j) => j.status === 'running' && j.accountId === a.id)?.wait || null,
@@ -366,7 +385,7 @@ function getSession(acc) {
   let s = sessions.get(acc.id);
   if (!s || s.opts.headless !== settings.headless) {
     if (s) s.close();
-    s = new MuseSession(acc, { headless: settings.headless });
+    s = new MuseSession(acc, { headless: settings.headless, onCookie: () => { if (accounts.includes(acc)) saveAcc(); } });
     sessions.set(acc.id, s);
   }
   return s;
@@ -437,17 +456,27 @@ function pumpReset() {
 async function runReset(acc) {
   busy.add(acc.id);
   resetting.set(acc.id, 'run');
-  try {
-    await getSession(acc).reset((m) => resetMsg.set(acc.id, m));
+  delete acc.resetDue;
+  // Muse vừa nhận đặt lại: ghi ngay, kể cả sau đó chờ Muse lên lại bị lỗi hay tool bị tắt.
+  const onDone = () => {
     acc.resetAt = Date.now();
     delete acc.resetErr;
-    if (acc.block && ['region', 'error'].includes(acc.block.reason)) { // cho chạy thử lại
+    delete acc.late; // khung chat đã xoá, không còn video tới trễ
+    if (acc.block && ['region', 'error', 'busy'].includes(acc.block.reason)) { // cho chạy thử lại
       if (acc.block.reason === 'region') acc.autoResetAt = Date.now();
       clearStrikes(acc);
       delete acc.block; acc.status = 'new'; acc.lastError = null;
     }
+    saveAcc();
+  };
+  // Nghỉ một lúc cho Muse ổn định rồi mới nhận prompt.
+  const rest = (min) => { if (!acc.block) { acc.block = { reason: 'busy', afterReset: true, at: Date.now(), until: Date.now() + min * 60000 }; acc.status = 'limited'; } };
+  try {
+    await getSession(acc).reset((m) => resetMsg.set(acc.id, m), { alive: () => !stopping, onDone });
     await readUsage(acc, true).catch(() => {});
+    rest(1);
   } catch (e) {
+    if (e.done) rest(settings.busyRestMin);
     if (!stopping) {
       acc.resetErr = e.message.split('\n')[0].slice(0, 300);
       if (/cookie/i.test(e.message) && (await isOnline())) { acc.status = 'invalid'; acc.lastError = e.message; }
@@ -460,6 +489,14 @@ async function runReset(acc) {
     saveAcc();
     pumpReset();
     tick();
+  }
+}
+// Tới giờ thì tự đặt lại các tài khoản lỗi vùng phải chờ video trễ (xem runJob).
+function pumpDue() {
+  for (const a of accounts) {
+    if (!a.resetDue || Date.now() < a.resetDue || !a.enabled) continue;
+    delete a.resetDue;
+    if (a.block && a.block.reason === 'region' && canAutoReset(a)) queueReset([a]);
   }
 }
 // Lỗi vùng/quốc gia thì tự đặt lại rồi chạy tiếp. Vừa đặt lại mà chưa tạo được gì đã lỗi vùng nữa thì thôi, giữ khoá.
@@ -490,6 +527,20 @@ function diskFault(tryWrite) {
   const t = path.join(OUTPUT, '.tm-thu-ghi');
   try { fs.writeFileSync(t, 'x'); fs.unlinkSync(t); return null; } catch (e) { return `Không ghi được file vào ổ đĩa (${e.code}). Kiểm tra ổ đĩa rồi bấm Chạy tiếp`; }
 }
+// Đang tạo thì mỗi phút dò mạng 1 lần, để không phải chờ hết giờ mới biết mất mạng. Mất 2 lần liền mới tạm dừng;
+// mục đang chờ vẫn chờ tiếp, có mạng lại kịp thì vẫn nhận được video.
+const NET_CHECK = +process.env.TM_NET_CHECK || 60 * 1000;
+let netBad = 0;
+async function watchNet() {
+  if (stopping || settings.paused || !working.size) { netBad = 0; return; }
+  const got = await Promise.all([...working].slice(0, 3).map((id) => pagePing(sessions.get(id))));
+  if (got.includes(true) || !got.includes(false)) { netBad = 0; return; }
+  if (++netBad < 2) return;
+  probeOk.at = 0;
+  if (await isOnline()) { netBad = 0; return; } // trang của tài khoản trục trặc, không phải mất mạng
+  if (!settings.paused) holdQueue(OFFLINE_MSG);
+}
+(function loop() { setTimeout(() => watchNet().catch(() => {}).finally(loop), NET_CHECK); })();
 async function resumeQueue() {
   let bad = null;
   if (settings.pauseReason) { // tool tự dừng: chỉ chạy lại khi lỗi đó đã hết
@@ -507,6 +558,7 @@ async function checkAccount(acc, auto) {
   if (busy.has(acc.id)) return;
   busy.add(acc.id);
   const prev = acc.status;
+  acc.was = prev;
   acc.status = 'checking';
   const asked = askLogin.delete(acc.id); // người dùng bấm Kiểm tra: mất đăng nhập thì đăng nhập lại luôn
   try {
@@ -534,6 +586,8 @@ async function runJob(acc, job) {
   job.stopReq = false;
   job.skipReq = false;
   delete job.wait;
+  delete job.sentAt;
+  delete job.review;
   job.stopped = false;
   job.attempts = (job.attempts || 0) + 1;
   const log = (m) => {
@@ -570,6 +624,7 @@ async function runJob(acc, job) {
       fileBase,
       timeoutMs: settings.timeoutMin * 60000,
       log,
+      onSent: () => { job.sentAt = Date.now(); saveJobs(); },
       onResent: () => {
         job.wait = { n: (job.wait?.n || 0) + 1, until: Math.max(Date.now() + settings.busyWaitMin * 60000, job.startedAt + settings.timeoutMin * 60000) };
         log(`Muse quá tải và đang tự thử lại (lần ${job.wait.n}) → chờ tới ${new Date(job.wait.until).toLocaleTimeString('vi-VN')}`);
@@ -581,6 +636,11 @@ async function runJob(acc, job) {
     job.status = 'done';
     job.file = path.basename(r.file);
     job.size = r.size;
+    const left = owed(acc).filter((x) => x.id !== job.id), took = Date.now() - job.sentAt;
+    if (r.mixed || (job.kind !== 'image' && left.length && took < FAST_VIDEO)) {
+      job.review = { why: r.mixed ? 'Muse đang tạo dở video khác trong cùng khung chat' : `Video tới sau ${Math.round(took / 1000)} giây, trong khi tài khoản còn video tạo dở`, maybe: left.map((x) => x.prompt) };
+      log(`Cần xem lại: ${job.review.why}, có thể đây là video của prompt khác`);
+    }
     delete acc.block;
     acc.status = 'ok';
     acc.lastError = null;
@@ -597,18 +657,21 @@ async function runJob(acc, job) {
   } catch (e) {
     if (stopping) {
       requeue = true; // đang tắt tool nên trình duyệt bị đóng: không phải lỗi, lần mở sau chạy lại
+      if (noteLate(acc, job) && !acc.block) restBusy(acc, true);
     } else if (job.stopReq) {
       // Người dùng bấm Dừng: không thử lại, không đổi trạng thái tài khoản.
       log('Đã dừng theo yêu cầu');
       job.status = 'error';
       job.error = 'Đã dừng';
       job.stopped = true;
+      if (noteLate(acc, job) && !acc.block) { restBusy(acc, true); log(`Muse có thể vẫn đang tạo dở → "${acc.name}" nghỉ ${settings.busyRestMin} phút`); }
       await dropSession(acc);
     } else if (job.skipReq || (job.wait && e.timeout)) {
       // Muse còn đang tự tạo lại nhưng người dùng bỏ qua, hoặc đã chờ hết giờ.
       log(`${job.skipReq ? 'Bỏ qua theo yêu cầu' : 'Đã chờ hết giờ mà Muse chưa gửi video'} → prompt chuyển cho tài khoản khác, "${acc.name}" nghỉ ${settings.busyRestMin} phút`);
       requeue = true;
       job.busyAt = acc.id;
+      noteLate(acc, job);
       restBusy(acc, true);
     } else if (e.busy) {
       // Muse quá tải và dừng hẳn: không phải lỗi của tài khoản hay prompt. Prompt giữ chỗ cũ trong hàng chờ, ưu tiên tài khoản khác.
@@ -616,6 +679,7 @@ async function runJob(acc, job) {
       job.busyAt = acc.id;
       acc.busyRow = (acc.busyRow || 0) + 1;
       log(`${e.message} (${acc.busyRow}/${MAX_BUSY} prompt liên tiếp ở "${acc.name}") → prompt chuyển cho tài khoản khác`);
+      if (e.timeout) noteLate(acc, job);
       if (acc.busyRow >= MAX_BUSY || e.timeout) { restBusy(acc, !!e.timeout); log(`"${acc.name}" nghỉ ${settings.busyRestMin} phút`); }
     } else {
     acc.busyRow = 0;
@@ -636,7 +700,9 @@ async function runJob(acc, job) {
       requeue = true;
       if (reason === 'region') {
         autoReset = canAutoReset(acc);
-        log(autoReset ? `Tự đặt lại Muse của "${acc.name}" để thử lại` : `"${acc.name}" vừa đặt lại mà vẫn lỗi vùng → giữ khoá`);
+        const due = autoReset && lateUntil(acc);
+        if (due) { acc.resetDue = due; autoReset = false; } // đặt lại sẽ xoá mất video còn tạo dở
+        log(due ? `"${acc.name}" còn video tạo dở, tới ${new Date(due).toLocaleTimeString('vi-VN')} mới tự đặt lại Muse` : autoReset ? `Tự đặt lại Muse của "${acc.name}" để thử lại` : `"${acc.name}" vừa đặt lại mà vẫn lỗi vùng → giữ khoá`);
       }
       await dropSession(acc); // tài khoản bị khoá thì đóng trình duyệt, không để chạy ngầm
     } else {
@@ -654,6 +720,7 @@ async function runJob(acc, job) {
         requeue = true; // mất mạng / Muse trục trặc: không phải lỗi của tài khoản hay prompt
         log('Không vào được muse.ai → tạm dừng hàng chờ, không tính lỗi');
         holdQueue(OFFLINE_MSG);
+        if (noteLate(acc, job)) restBusy(acc, true);
         await dropSession(acc);
       } else if (isJobFault(e.message)) {
         job.status = 'error';
@@ -685,7 +752,7 @@ async function runJob(acc, job) {
           if (settings.notify) systemNotify('NextTool - Muse AI', `Cần kiểm tra tài khoản ${acc.name}`, `Lỗi ${MAX_STRIKES} prompt liên tiếp, đã khoá 24 tiếng`);
         }
         }
-        if (e.timeout && !acc.block) { // video có thể tới trễ: nghỉ để không lưu nhầm sang prompt mới
+        if ((e.timeout || !replyKind(e.message)) && noteLate(acc, job) && !acc.block) { // video có thể tới trễ: nghỉ để không lưu nhầm sang prompt mới
           restBusy(acc, true);
           log(`"${acc.name}" nghỉ ${settings.busyRestMin} phút`);
         }
@@ -698,6 +765,7 @@ async function runJob(acc, job) {
     job.stopReq = false;
     job.skipReq = false;
     delete job.wait;
+    delete job.sentAt;
     if (requeue) {
       job.status = 'queued';
       job.accountId = null;
@@ -710,6 +778,7 @@ async function runJob(acc, job) {
     if (job.status !== 'queued') notifyBatch(job.batch);
     saveJobs();
     saveAcc();
+    sessions.get(acc.id)?.keepCookies?.(); // trang có thể còn mở để làm mục tiếp
     // Có mục tiếp thì chạy luôn trên trang đang mở; không thì đóng trang, không để trang rảnh chiếm máy.
     setImmediate(() => { tick(); if (!busy.has(acc.id)) dropSession(acc).catch(() => {}); });
   }
@@ -814,6 +883,7 @@ async function writeZip(out, files) {
 // Tới giờ thì tự mở lại, kể cả khi hàng chờ đang tạm dừng hoặc cookie đã hỏng; mở xong kiểm tra ngay cho số liệu mới.
 function reopen() {
   const now = Date.now();
+  pumpDue();
   const due = accounts.filter((a) => a.block && blockUntil(a.block) && now > blockUntil(a.block) && !busy.has(a.id));
   if (!due.length) return;
   const probe = [], open = [];
@@ -821,7 +891,8 @@ function reopen() {
     const b = a.block;
     if (a.status === 'invalid' || a.status === 'login') { delete a.block; clearStrikes(a); }
     else if (isWeekBlock(b) && !b.retry && a.enabled) { b.since = b.since || blockUntil(b); b.until = now + RESET_CHECK; probe.push(a); } // kiểm tra trước, bật sau
-    else { unblock(a, b.reason === 'busy'); if (a.enabled) open.push(a); }
+    else { const once = a.autoResetAt; unblock(a, b.reason === 'busy'); if (once) a.autoResetAt = once; // hết giờ nghỉ không phải là đã chạy tốt: giữ dấu để không tự đặt lại lần hai
+      if (a.enabled) open.push(a); }
   }
   saveAcc();
   queueCheck(open);
@@ -864,7 +935,8 @@ function tick() {
     if (!usable(acc)) continue;
     live++;
     const can = queue.filter((j) => !(j.tried || []).includes(acc.id)); // không giao lại mục đã lỗi ở chính tài khoản này
-    const job = can.find((j) => j.busyAt !== acc.id) || can[0]; // vừa bị quá tải ở đây thì ưu tiên để tài khoản khác làm
+    // Vừa quá tải ở đây thì để tài khoản khác đang rảnh làm; không còn ai rảnh mới làm lại ở tài khoản này.
+    const job = can.find((j) => j.busyAt !== acc.id || !accounts.some((o) => o !== acc && !(j.tried || []).includes(o.id) && usable(o)));
     if (!job) continue;
     queue = queue.filter((j) => j !== job);
     runJob(acc, job);
@@ -898,15 +970,17 @@ const upload = multer({
 
 // Giao diện chỉ nhận đúng phần đang xem: số đếm + một trang thẻ của dự án/loại/tab đang mở.
 // Query: project, vf/if (tab lọc video/ảnh), vn/in (số thẻ cần hiện).
-const FILTERS = { all: null, active: ['queued', 'running'], done: ['done'], error: ['error'] };
+const FILTERS = { all: null, active: ['queued', 'running'], done: ['done'], error: ['error'], review: null };
+const isReview = (j) => j.status === 'done' && !!j.review; // video có thể của prompt khác, chờ người dùng xem lại
 const isLive = (j) => j.status === 'running' || j.status === 'queued';
-const matchFilter = (f, j) => !FILTERS[f] || FILTERS[f].includes(j.status);
+const matchFilter = (f, j) => f === 'review' ? isReview(j) : !FILTERS[f] || FILTERS[f].includes(j.status);
 function buildView(pid, kind, filter, limit, qpos) {
-  const counts = { all: 0, active: 0, done: 0, error: 0 };
+  const counts = { all: 0, active: 0, done: 0, error: 0, review: 0 };
   const groups = new Map(); // batch -> { all: [...] , vis: [...] }
   for (const j of jobs) {
     if (j.projectId !== pid || (j.kind || 'video') !== kind) continue;
     counts.all++;
+    if (isReview(j)) counts.review++;
     if (isLive(j)) counts.active++; else if (j.status === 'done') counts.done++; else if (j.status === 'error') counts.error++;
     let g = groups.get(j.batch);
     if (!g) groups.set(j.batch, (g = { b: j.batch, n: { total: 0, done: 0, running: 0, queued: 0, error: 0 }, t0: j.createdAt, tMax: 0, live: false, vis: [] }));
@@ -948,7 +1022,7 @@ app.get('/api/state', (req, res) => {
   const flt = (v) => (v in FILTERS ? v : 'all');
   res.json({
     accounts: accounts.map(publicAcc), projects: projects.map((p) => ({ ...p, counts: pc.get(p.id) })), project: pid,
-    stats, settings, costs: costTable(), limitSeen: limitSeen(), limitStats: limitStats(), dataNote: loadedAcc.note, hold: holdMsg(), history, platform: process.platform, update, disk: diskInfo(), autoLogin: autoLoginOn, login: loginCtl ? loginCtl.loginState() : null,
+    stats, settings, costs: costTable(), limitSeen: limitSeen(), limitStats: limitStats(), dataNote: loadedAcc.note, hold: holdMsg(), history, platform: process.platform, update, disk: diskInfo(), autoLogin: autoLoginOn, login: loginCtl ? loginCtl.loginState() : null, windows: listWindows(),
     view: { video: buildView(pid, 'video', flt(q.vf), lim(q.vn), qpos), image: buildView(pid, 'image', flt(q.if), lim(q.in), qpos) },
   });
 });
@@ -1025,6 +1099,11 @@ app.post('/api/accounts', (req, res) => {
 // Đăng nhập trên tool: mở cửa sổ muse.ai, người dùng tự đăng nhập, tool lấy cookie.
 // Body: { id? (đăng nhập lại tài khoản có sẵn), name? (tên cho tài khoản mới) }
 let loginBusy = false;
+const who = (acc) => ({ id: acc.id, no: accounts.indexOf(acc) + 1, name: acc.email || acc.name }); // tên gắn lên cửa sổ
+app.post('/api/windows/:key/show', async (req, res) => {
+  const ok = await showWindow(req.params.key).catch(() => false);
+  ok ? res.json({ ok }) : res.status(404).json({ error: 'Cửa sổ này đã đóng' });
+});
 app.post('/api/accounts/login', async (req, res) => {
   if (loginBusy) return res.status(409).json({ error: 'Đang có 1 cửa sổ đăng nhập mở rồi' });
   const { id, name, group } = req.body || {};
@@ -1033,7 +1112,7 @@ app.post('/api/accounts/login', async (req, res) => {
   if (acc && busy.has(acc.id)) return res.status(409).json({ error: 'Tài khoản đang bận, thử lại sau' });
   loginBusy = true;
   try {
-    const cookie = await loginInteractive();
+    const cookie = await loginInteractive({ who: acc ? who(acc) : { name: `Tài khoản mới${name && name.trim() ? ': ' + name.trim() : ''}` } });
     if (acc) {
       if (name && name.trim()) acc.name = name.trim();
       if (group !== undefined) acc.group = String(group).trim();
@@ -1060,7 +1139,7 @@ let loginCtl = null; // { loginState, pumpLogin } khi autologin.js đang bật
 try {
   const al = require('./autologin');
   if (al.ENABLED) {
-    loginCtl = al.install(app, { getAccounts: () => accounts, saveAcc, busy, tick, dropSession, checkAccount: (a) => { queueCheck([a]); tick(); }, clearStrikes, getParallel: () => settings.loginParallel });
+    loginCtl = al.install(app, { getAccounts: () => accounts, who, saveAcc, busy, tick, dropSession, checkAccount: (a) => { queueCheck([a]); tick(); }, clearStrikes, getParallel: () => settings.loginParallel });
     autoLoginOn = true;
   }
 } catch (e) {
@@ -1108,7 +1187,7 @@ app.post('/api/accounts/:id/browser', (req, res) => {
   if (browserOpen.has(acc.id)) return res.status(409).json({ error: 'Cửa sổ của tài khoản này đang mở rồi' });
   browserOpen.add(acc.id);
   res.json({ ok: true });
-  openAccountBrowser(acc.cookie)
+  openAccountBrowser(acc.cookie, who(acc))
     .then((cookie) => {
       if (cookie && accounts.includes(acc)) { acc.cookie = cookie; saveAcc(); }
     })
@@ -1300,12 +1379,20 @@ app.post('/api/jobs/:id/skip', async (req, res) => {
   res.json({ ok: true });
 });
 
+app.post('/api/jobs/:id/reviewed', (req, res) => {
+  const j = jobs.find((x) => x.id === req.params.id);
+  if (!j) return res.status(404).end();
+  delete j.review;
+  saveJobs();
+  res.json({ ok: true });
+});
+
 app.post('/api/jobs/:id/retry', (req, res) => {
   const j = jobs.find((x) => x.id === req.params.id);
   if (!j || j.status === 'running') return res.status(400).end();
   if (j.status === 'done') {
     // Tạo lại = thêm 1 job mới cùng thông số, giữ video cũ.
-    jobs.push(resetJob({ ...j, id: crypto.randomUUID(), file: null, dir: null, size: null, startedAt: null, createdAt: Date.now() }));
+    jobs.push(resetJob({ ...j, id: crypto.randomUUID(), review: undefined, file: null, dir: null, size: null, startedAt: null, createdAt: Date.now() }));
   } else {
     const pr = String((req.body && req.body.prompt) || '').trim(); // "Sửa & thử lại"
     if (pr && pr !== j.prompt) {
