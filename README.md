@@ -135,6 +135,8 @@ Tài khoản, cookie, dự án và video/ảnh đã tạo được giữ nguyên
 | Báo cổng 3456 đang bận | Tool đang chạy ở cửa sổ khác — đóng cửa sổ đó, hoặc mở thẳng <http://localhost:3456> |
 | Tài khoản báo **Cần đăng nhập** | Bấm **Đăng nhập lại** trên dòng đó |
 | Video chờ mãi không chạy | Xem dải cảnh báo đỏ — có thể không còn tài khoản khả dụng |
+| Video đang tạo rất lâu | Tool chờ tới khi Muse trả video, không giới hạn giờ. Muốn chuyển sang tài khoản khác thì bấm **Bỏ qua** trên thẻ video |
+| Thẻ ghi *Cần xem lại* | Muse không ghi rõ video là của prompt nào. Xem video rồi bấm **Đúng rồi** hoặc **Tạo lại** |
 | Không thấy thông báo khi xong | Bật quyền thông báo trong cài đặt hệ thống, và bật **Cài đặt → Thông báo khi xong** |
 
 ---

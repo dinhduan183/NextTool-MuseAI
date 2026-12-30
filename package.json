@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Kho proxy: dán sẵn proxy, tool tự chia cho tài khoản mới, đặt số tài khoản tối đa mỗi proxy, đổi một proxy là mọi tài khoản đang dùng đổi theo. Trang Tài khoản thành bảng danh sách có bộ lọc, cờ quốc gia, bấm ô để xem hoặc sửa. Đặt lại Muse mở cửa sổ cho bạn xem, đếm ngược 5 giây để kịp huỷ. Đọc được mã OTP từ link hộp thư Mailluna."
+  "changelog": "Mỗi tài khoản chỉ giữ 1 prompt và chờ tới khi có video, không chuyển sang tài khoản khác khi Muse còn đang vẽ nên không tốn hạn mức 2 lần. Mỗi video có mã riêng để về đúng prompt, kể cả khi Muse trả dồn nhiều video. Muse im lặng lâu thì tool tự nhắn hỏi; không muốn chờ thì bấm Bỏ qua. Tài khoản lỗi trang thì nghỉ ngay, đồng hồ chỉ tính từ lúc gửi prompt."
 }

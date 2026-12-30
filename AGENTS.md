@@ -1,6 +1,6 @@
 # ToolMuse (NextTool - Muse AI): tài liệu cho agent và chuyên gia
 
-Cập nhật 30/12/2026, v3.0.0. Cách cài và cách dùng: xem `README.md`.
+Cập nhật 30/12/2026, v3.1.0. Cách cài và cách dùng: xem `README.md`.
 
 ## 1. Mục đích
 
@@ -29,6 +29,7 @@ Node.js 18+, Express, Playwright (Chromium). Không có bước build, chưa có
 | `launcher.js` | Chạy `server.js`, khởi động lại sau khi cập nhật |
 | `server.js` | API, hàng chờ, chia việc, phân loại lỗi, khoá/mở tài khoản, tự cập nhật |
 | `muse.js` | Điều khiển trang muse.ai: gửi prompt, chờ và tải kết quả, đọc hạn mức, Đặt lại Muse |
+| `match.js` | Ghép video trong khung chat với đúng prompt theo mã, các câu tool nhắn cho Muse |
 | `reply.js` | Hiểu câu trả lời bằng chữ của Muse (quá tải, hết lượt, lỗi vùng, vi phạm…) |
 | `quota.js` | Đọc ngày reset hạn mức tuần |
 | `autologin.js` | Tự đăng nhập bằng email, mật khẩu, link OTP; tắt được bằng `ENABLED` |
@@ -43,14 +44,14 @@ Dữ liệu lưu bằng file JSON trong `data/`, không có database. Nhật ký
 ## 4. Một prompt đi qua những bước nào
 
 1. `POST /api/jobs` tạo mục, trạng thái `queued`.
-2. `tick()` giao việc: mỗi tài khoản làm 1 prompt một lúc, nhiều tài khoản chạy song song (giới hạn bằng `maxThreads`). Tài khoản sắp reset hạn mức được dùng trước.
+2. `tick()` giao việc: mỗi tài khoản giữ đúng 1 prompt, có kết quả rồi mới nhận prompt khác; nhiều tài khoản chạy song song (giới hạn bằng `maxThreads`). Mục đã gửi mà tool phải ngừng chờ (`job.at`) được quay lại trước. Tài khoản sắp reset hạn mức được dùng trước.
 3. `runJob()` đọc lại hạn mức nếu số liệu cũ hơn 30 phút, rồi gọi `MuseSession.generate()`.
-4. `generate()` đính ảnh, gõ prompt vào ô chat và đánh dấu tin nhắn vừa gửi. Cứ 3 giây tool đọc phần **nằm sau** tin nhắn đó để tìm video/ảnh hoặc lời từ chối.
+4. `generate()` lấy các video cũ còn nợ, đính ảnh, gửi prompt kèm mã riêng (`TM-K7Q2`). Cứ 3 giây tool đọc cả khung chat (`scan`) rồi ghép từng video với prompt (`matchChat`). Không có hạn giờ: Muse im lặng `timeoutMin` phút thì tải lại trang, nhắn hỏi rồi chờ tiếp.
 5. Có kết quả thì lưu vào `output/<dự án>/`. Có lỗi thì `runJob()` phân loại theo bảng ở mục 5.
 
 **Vì sao đọc giao diện mà không gọi API:** Muse gửi chat qua WebSocket mã hoá. Vì vậy tool phụ thuộc vào chữ và cấu trúc trang Muse; Muse đổi giao diện hoặc câu chữ là có thể hỏng.
 
-**Tool không có mã để nối video với prompt.** Tool chỉ dựa vào vị trí: video cuối cùng nằm sau tin nhắn vừa gửi được coi là kết quả của prompt đó. Khi không chắc, tool vẫn lưu nhưng gắn **Cần xem lại** (`job.review`) để người dùng quyết định.
+**Ghép video với prompt** (`match.js`). Muse hay để dành prompt chưa xong rồi trả gộp nhiều video một lượt, sai thứ tự, và ghi chú trên từng video. Vì vậy tool dặn Muse ghi mã ngay trên video, rồi đọc ghi chú đó: có mã thì theo mã, không có thì so nội dung prompt. Video mang mã lạ thì bỏ qua. Muse không ghi gì mà tài khoản không còn nợ video nào thì nhận cho prompt đang chờ; còn nợ, hoặc nhiều video cùng lúc, thì vẫn lưu nhưng gắn **Cần xem lại** (`job.review`). Ảnh không gắn mã, vẫn lấy ảnh cuối nằm sau tin nhắn.
 
 ## 5. Phân loại lỗi (đã chốt với chủ dự án)
 
@@ -58,19 +59,21 @@ Số phút và số lần dưới đây là mặc định. Mục có tên trong 
 
 | # | Tình huống | Xử lý |
 |---|---|---|
-| 1 | Mất mạng, Muse sập | Khi đang tạo, tool dò mạng mỗi phút, mất 2 lần liền thì dừng. Prompt lỗi về hàng chờ, không tính lỗi; prompt đang chờ vẫn chờ tiếp. **Tạm dừng hàng chờ**, chỉ chạy lại khi người dùng bấm Chạy tiếp; còn lỗi thì dừng tiếp |
+| 1 | Mất mạng, Muse sập | Khi đang tạo, tool dò mạng mỗi phút, mất 2 lần liền thì dừng. Prompt đã gửi vẫn ở lại tài khoản đó, chưa gửi thì về hàng chờ, không tính lỗi. **Tạm dừng hàng chờ**, chỉ chạy lại khi người dùng bấm Chạy tiếp; còn lỗi thì dừng tiếp |
 | 2 | Ổ đĩa còn dưới 1 GB, không ghi được file | Như dòng 1 |
 | 3 | Hết lượt tuần | Prompt sang tài khoản khác. Tài khoản nghỉ tới ngày reset, thấy % đã dùng giảm mới bật lại |
 | 4 | Không hỗ trợ vùng | Prompt sang tài khoản khác. Tự Đặt lại Muse 1 lần; vẫn lỗi vùng thì khoá tới khi người dùng xử lý |
 | 5 | Vi phạm nội dung, thiếu ảnh tham chiếu | Báo lỗi prompt, không thử lại |
-| 6 | Quá tải, Muse **tự thử lại** | Mỗi lần Muse báo thì chờ thêm 10 phút (`busyWaitMin`), không giới hạn số lần. Người dùng có nút Mở xem, +10 phút, Bỏ qua. Bỏ qua hoặc hết giờ: prompt sang tài khoản khác, tài khoản cũ nghỉ 10 phút |
-| 7 | Quá tải, Muse **dừng và hỏi** có thử lại không | Bấm "Thử tạo lại" tại chỗ 1 lần (`busyRetry`, 0 = tắt), nút không ăn thì nhắn tin. Vẫn quá tải thì sang tài khoản khác; 3 prompt liên tiếp thì tài khoản nghỉ 10 phút (`busyRestMin`) |
-| 8 | Hết giờ chờ (`timeoutMin`, 10 phút), Muse im lặng | Prompt xuống cuối hàng chờ, tính 1 lỗi cho tài khoản, tài khoản nghỉ 10 phút |
-| 9 | Mất đăng nhập, lỗi lạ | Cảnh báo người dùng ngay lần đầu. Prompt sang tài khoản khác; 3 prompt lỗi liên tiếp thì khoá tài khoản 24 tiếng |
+| 6 | Quá tải, Muse **tự thử lại** | Chờ tiếp tại chỗ, không giới hạn. Người dùng có nút Mở xem, Bỏ qua |
+| 7 | Quá tải, Muse **dừng và hỏi** có thử lại không | Bấm "Thử tạo lại" ngay (`busyRetry` lần, mặc định 1), nút không ăn thì nhắn tin. Vẫn quá tải thì cứ `busyRestMin` phút (10) thử lại một lần. Prompt không sang tài khoản khác |
+| 8 | Muse im lặng quá `timeoutMin` phút (10) | Tải lại trang xem có video chưa, chưa có thì nhắn hỏi, rồi chờ tiếp. Muse trả lời là không còn nhớ thì gửi lại prompt ở chính tài khoản đó, tối đa 2 lần |
+| 9 | Lỗi trang, mất đăng nhập, lỗi lạ | **Chưa gửi:** tải lại trang và thử thêm 1 lần; vẫn lỗi thì prompt sang tài khoản khác, tài khoản nghỉ `busyRestMin` phút, 3 prompt lỗi liên tiếp thì khoá 24 tiếng. **Đã gửi:** prompt ở lại, tool mở lại trang ngay 1 lần, vẫn lỗi thì nghỉ rồi thử tiếp; mất đăng nhập thì chờ người dùng đăng nhập lại hoặc bấm Bỏ qua. Cảnh báo ghi rõ prompt và giờ, tự tắt khi tài khoản gửi được prompt mới |
 
-Với dòng 8 và 9, prompt đã lỗi ở 3 tài khoản đang chạy tốt thì kết luận lỗi do prompt và xoá các lỗi nó gây ra cho tài khoản.
+Với dòng 9, prompt đã lỗi ở 3 tài khoản đang chạy tốt thì kết luận lỗi do prompt và xoá các lỗi nó gây ra cho tài khoản.
 
-**Video tới trễ.** Prompt đã gửi mà tool bỏ ngang (bấm Dừng, bỏ qua, hết giờ, mất mạng, tắt tool) được nhớ trong `acc.late` 2 tiếng, và tài khoản nghỉ `busyRestMin` phút. Video bị gắn **Cần xem lại** khi Muse nhắc tới video khác (`readOthers`), khi nhiều video hiện ra cùng lúc, hoặc khi tài khoản còn video dở mà video mới tới trước 45 giây.
+**Prompt đã gửi thì ở lại tài khoản đó** (`job.sentAt`, `job.at`, `holders`, `canResume`, `release` trong `server.js`). Giao cho tài khoản khác khi Muse còn đang vẽ là tốn hạn mức 2 lần, và prompt cũ sẽ dồn lại trong khung chat. Chỉ chuyển khi: chưa gửi được, Muse từ chối rõ ràng, hoặc người dùng bấm Bỏ qua. Tắt tool, mất mạng, lỗi trang thì mục về trạng thái chờ kèm `job.at`, sau đó quay lại đúng khung chat; trong lúc đó tài khoản không nhận prompt khác.
+
+**Nợ video** (`acc.late`, `debtsOf`). Khi người dùng Dừng, Bỏ qua, hoặc Muse từ chối, tool nhắn Muse huỷ và nhớ mã đó tới khi nhận được video hoặc tài khoản được Đặt lại Muse (tối đa 100 mục). Video của mã đó tới sau: prompt chưa xong thì nhận luôn, kể cả khi đang chạy ở tài khoản khác (`runs` làm tài khoản kia thôi chờ); đã xong rồi thì bỏ.
 
 **Đặt lại Muse** (`reset`, `waitReady` trong `muse.js`; `runReset`, `pumpDue`, `canAutoReset` trong `server.js`). Chỉ bấm xác nhận đúng 1 lần. Người dùng tự bấm thì chạy trong cửa sổ thật (`opts.show`), dải tên ghi bước đang làm, đếm ngược 5 giây trước khi xác nhận: đóng cửa sổ trước đó là huỷ (`e.cancelled`), đóng sau đó thì tool kiểm tra tiếp ở chế độ ngầm. Xong thì cửa sổ tự đóng, lỗi thì để lại cho người dùng xem. Cửa sổ rộng tối thiểu 1200px (`placeWide`); đừng thu nhỏ trang bằng scale, sẽ bấm trượt nút. Tool tự đặt lại thì chạy ngầm. Sau đó tải lại trang, chờ Muse kết nối và đứng yên 10 giây (tối đa 3 phút) mới báo xong. Không thấy Muse xác nhận thì so lịch sử chat trước và sau để kết luận. Đặt lại xong tài khoản nghỉ 1 phút. Tài khoản lỗi vùng còn video dở thì chờ hết giờ nghỉ mới tự đặt lại (`acc.resetDue`). `acc.autoResetAt` chặn tự đặt lại lần hai khi chưa tạo được gì.
 
@@ -95,16 +98,16 @@ Với dòng 8 và 9, prompt đã lỗi ở 3 tài khoản đang chạy tốt th�
 
 **Cửa sổ đăng nhập và Mở muse.ai** có dải tên tài khoản (`labelWindow` trong `muse.js`).
 
-Các hàm chính trong `server.js`: `runJob`, `tick`, `reopen` (mở lại tài khoản hết giờ nghỉ), `restBusy`, `noteLate`, `watchNet`, `holdQueue`, `resumeQueue`, `warnAcc`. Trong `reply.js`: `readBusy` tách dòng 6 với 7, `readReply` nhận ra dòng 3, 4, 5.
+Các hàm chính trong `server.js`: `runJob`, `finishJob`, `debtsOf`, `tick`, `reopen` (mở lại tài khoản hết giờ nghỉ), `restBusy`, `noteLate`, `release`, `watchNet`, `holdQueue`, `resumeQueue`, `warnAcc`. Trong `reply.js`: `readBusy` tách dòng 6 với 7, `readReply` nhận ra dòng 3, 4, 5.
 
 **Số liệu thật tối 29–30/12/2026** (trước khi có logic này): 39 lượt quá tải, gồm 33 lượt Muse dừng hẳn và 6 lượt Muse tự thử lại. Bình thường video xong sau 1–4 phút, còn thông báo quá tải thường tới sau 5–6 phút. Mọi prompt bị quá tải cuối cùng đều ra video.
 
 ## 6. Tình trạng và vấn đề còn mở
 
-Dòng 1, 2, 6, 7, 8, 9 vừa được sửa hoặc viết mới. Đã thử bằng Muse giả lập, **chưa chạy với Muse thật**.
+Cách chờ và ghép video theo mã (v3.1.0) đã chạy thật 3 prompt trên 1 tài khoản (30/12/2026): cả 3 video đúng prompt, cả 3 lần Muse báo quá tải sau gần 6 phút rồi ra video khoảng 1 phút rưỡi sau khi tool nhắn thử lại. Trả dồn nhiều video, nhắn hỏi khi Muse im lặng và lỗi không bấm được ô chat **mới thử bằng Muse giả lập**.
 
-1. **Có thể lưu nhầm video.** Đã có 2 video bị lưu vào sai prompt: video của prompt trước tới trễ, đúng lúc tài khoản đang làm prompt sau. Giờ tool cho tài khoản nghỉ và gắn Cần xem lại, nhưng đây là phỏng đoán theo câu chữ và thời gian: vẫn có thể sót hoặc báo thừa.
-2. **Video tới sau khi tool đã bỏ qua thì không được tải về.** Prompt được làm lại ở tài khoản khác, có thể tốn hạn mức 2 lần. Mất mạng giữa chừng cũng vậy.
+1. **Chưa biết Muse có ghi mã đều đặn không.** Trong 3 prompt thử thật, đã xem khung chat của 1 prompt và Muse có ghi; không video nào bị vẽ mã vào hình. Đã thấy trên Muse thật là video trả gộp có ghi chú số và nội dung prompt. Không có mã thì tool dựa vào nội dung, vẫn có thể phải nhờ người dùng xem lại.
+2. **Tài khoản có thể đứng chờ rất lâu** nếu Muse không bao giờ trả video. Tool chỉ nhắn hỏi, người dùng phải tự bấm Bỏ qua. Bỏ qua khi Muse vẽ gần xong thì vẫn tốn hạn mức 2 lần. Tài khoản đang chờ vẫn chiếm 1 luồng của `maxThreads`. Chưa rõ khung chat Muse sau khi tải lại giữ được bao nhiêu tin cũ.
 3. **Chưa biết** nút "Thử tạo lại" thành công bao nhiêu phần trăm và Muse có trừ thêm hạn mức không.
 4. **Đặt lại Muse** đã chạy thật thành công 1 lần (30/12/2026, khoảng 32 giây). Chưa biết prompt đầu tiên sau đặt lại có chạy ổn không (Muse mở đầu bằng câu hỏi tên), và chưa có dữ liệu cho thấy đặt lại chữa được lỗi vùng.
 5. **Đăng nhập tay nhầm tài khoản.** Tool không đối chiếu email, nên cookie có thể lưu vào sai thẻ; hiện chỉ có dải tên trên cửa sổ để tránh nhầm.
@@ -112,10 +115,10 @@ Dòng 1, 2, 6, 7, 8, 9 vừa được sửa hoặc viết mới. Đã thử bằ
 
 ## 7. Câu hỏi cần góp ý
 
-1. Làm sao nối chắc chắn một video với đúng prompt khi chỉ đọc được giao diện? Ví dụ mở đoạn chat mới cho mỗi prompt, gắn mã vào prompt, hay so nội dung video.
-2. Có nên quay lại đoạn chat cũ để lấy video tới trễ trước khi làm lại prompt ở tài khoản khác không?
+1. Muse không ghi mã thì còn cách nào nối chắc chắn video với prompt? Ví dụ so nội dung video với prompt.
+2. Nhắn hỏi khi Muse im lặng có làm chậm hoặc ngắt lượt đang vẽ không?
 3. Bảng 9 dòng còn thiếu tình huống nào, hoặc xử lý dòng nào chưa hợp lý?
-4. Các con số mặc định (chờ 10 phút, nghỉ 10 phút, 3 lần liên tiếp) có hợp với số liệu ở mục 5 không?
+4. Các con số mặc định (im lặng 10 phút thì hỏi, nghỉ 10 phút, 3 lần liên tiếp) có hợp với số liệu ở mục 5 không?
 5. Có cách nào nhận diện trạng thái của Muse chắc hơn dò cụm từ không?
 6. Đặt lại Muse nên làm thế nào cho ổn định, và có nên để tool tự chạy không, khi thao tác này xoá dữ liệu vĩnh viễn?
 

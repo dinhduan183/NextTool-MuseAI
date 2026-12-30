@@ -459,14 +459,12 @@
       <div class="setrow"><div><div class="st-t">Khi nào tài khoản nghỉ chờ reset</div><div class="small mut" id="limHelp"></div><div class="small" id="limStat" style="margin-top:4px" hidden></div></div>
         <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-end;flex:none"><div class="seg sm" id="limSeg"><button onclick="setAuto(true)">Tự động</button><button onclick="setAuto(false)">Tự đặt mức %</button></div>
         <div class="num-unit" id="limBox"><input type="number" id="usageLimit" min="0" max="100"><span class="small mut">%</span></div></div></div>
-      <div class="setrow"><div><div class="st-t">Thời gian chờ tối đa mỗi lượt tạo</div><div class="small mut">Quá thời gian này mà Muse chưa trả video/ảnh thì prompt xuống cuối hàng chờ và chuyển sang tài khoản khác. Tài khoản lỗi 3 prompt liên tiếp thì bị khoá 24 tiếng.</div></div>
+      <div class="setrow"><div><div class="st-t">Muse im lặng bao lâu thì nhắn hỏi</div><div class="small mut">Prompt đã gửi thì tool chờ tới khi có kết quả, không giới hạn giờ. Quá thời gian này mà Muse không nói gì thì tool tải lại trang, nhắn hỏi rồi chờ tiếp. Tài khoản chưa có kết quả thì không nhận prompt mới; bạn bấm Bỏ qua trên thẻ video nếu không muốn chờ.</div></div>
         <div class="num-unit"><input type="number" id="timeoutMin" min="1" max="60"><span class="small mut">phút</span></div></div>
-      <div class="setrow"><div><div class="st-t">Muse quá tải: số lần thử lại tại chỗ</div><div class="small mut">Muse dừng và hỏi có muốn thử lại thì tool bấm "Thử tạo lại" chừng này lần, vẫn quá tải mới chuyển prompt cho tài khoản khác. Để 0 là chuyển luôn.</div></div>
+      <div class="setrow"><div><div class="st-t">Muse quá tải: số lần thử lại ngay</div><div class="small mut">Muse dừng và hỏi có muốn thử lại thì tool bấm "Thử tạo lại" ngay chừng này lần. Vẫn quá tải thì cứ hết giờ nghỉ bên dưới lại thử một lần, prompt không chuyển sang tài khoản khác.</div></div>
         <div class="num-unit"><input type="number" id="busyRetry" min="0" max="5"><span class="small mut">lần</span></div></div>
-      <div class="setrow"><div><div class="st-t">Muse quá tải: tài khoản nghỉ</div><div class="small mut">Muse báo quá tải và dừng hẳn ở 3 prompt liên tiếp thì tài khoản nghỉ chừng này rồi tự chạy lại. Prompt chuyển cho tài khoản khác, không tính là lỗi. Tài khoản hết giờ chờ mà chưa có video cũng nghỉ chừng này, để video tới trễ không bị lưu nhầm.</div></div>
+      <div class="setrow"><div><div class="st-t">Thời gian nghỉ</div><div class="small mut">Dùng cho 3 việc: giãn cách giữa các lần thử lại khi Muse quá tải, tài khoản nghỉ sau khi bạn bấm Dừng hoặc Bỏ qua, và tài khoản nghỉ khi trang Muse bị lỗi.</div></div>
         <div class="num-unit"><input type="number" id="busyRestMin" min="1" max="240"><span class="small mut">phút</span></div></div>
-      <div class="setrow"><div><div class="st-t">Muse quá tải: chờ thêm khi Muse tự thử lại</div><div class="small mut">Mỗi lần Muse báo đã gửi lại yêu cầu thì chờ thêm chừng này. Trong lúc chờ, bạn bấm được Mở xem, chờ thêm hoặc Bỏ qua trên thẻ video.</div></div>
-        <div class="num-unit"><input type="number" id="busyWaitMin" min="1" max="60"><span class="small mut">phút</span></div></div>
       <div class="setrow"><div><div class="st-t">Thư mục lưu video và ảnh</div><div class="small mut">Mỗi dự án một thư mục con trong <code>output/</code>.</div><div class="small mut" id="diskInfo">…</div></div>
         <div style="display:flex;gap:8px;flex:none"><button id="diskBtn" onclick="measureDisk()">↻ Đo lại</button><button onclick="openFolder()">📁 Mở thư mục</button></div></div>
       <div class="setrow"><div><div class="st-t">Nhắc khi thư mục output quá lớn</div><div class="small mut">Hiện cảnh báo khi <code>output/</code> vượt mức này (để 0 là không nhắc). Tool luôn cảnh báo khi ổ đĩa còn dưới 10 GB. Tool không tự xoá video/ảnh — bạn tự chép đi hoặc xoá bớt.</div></div>
@@ -618,12 +616,14 @@ function accGroupOf(a) {
   return b || s === 'exhausted' ? 'rest' : 'active';
 }
 const inGroup = (k) => state.accounts.filter((a) => accGroupOf(a) === k).length;
+// Vì sao lượt đang tạo phải chờ lâu, xem onWait trong muse.js.
+const waitText = (w) => w.why === 'ask' ? `Muse im lặng lâu, tool đã nhắn hỏi ${w.n} lần` : w.why === 'stopped' ? `Muse quá tải và dừng, thử lại lúc ${fmtDay(w.until).slice(0, 5)}` : w.why === 'retry' ? `Muse quá tải, đã bấm thử lại ${w.n} lần` : `Muse quá tải, đang tự thử lại (lần ${w.n})`;
 function accInfo(a) {
   const b = a.block, on = isOn(a);
   if (a.resetting) return { key: 'run', on, cls: 'run', icon: '♻', label: a.resetting === 'run' ? 'Đang đặt lại Muse' : 'Chờ đặt lại Muse', text: esc(a.resetMsg || 'Đang chờ tới lượt…') };
   if (a.status === 'login') return { key: 'login', on: false, cls: 'run', icon: '🔑', label: a.busy ? 'Đang đăng nhập' : 'Chờ đăng nhập', text: esc(a.loginMsg || 'Đang đăng nhập…') };
   if (a.status === 'checking') return { key: 'run', on, cls: 'run', icon: '↻', label: 'Đang kiểm tra', text: 'Đang đọc hạn mức trên Muse…' };
-  if (a.running && a.wait) return { key: 'run', on, cls: 'run', icon: '⏳', label: 'Muse đang thử lại', text: `Muse quá tải và đã tự gửi lại yêu cầu (lần ${a.wait.n}). Chờ video tới ${fmtDay(a.wait.until)}.` };
+  if (a.running && a.wait) return { key: 'run', on, cls: 'run', icon: '⏳', label: a.wait.why === 'ask' ? 'Đang chờ Muse' : 'Muse quá tải', text: waitText(a.wait) + '. Tài khoản không nhận prompt mới cho tới khi có kết quả.' };
   if (a.running) return { key: 'run', on, cls: 'run', icon: '⏳', label: 'Đang tạo', text: 'Muse đang tạo video/ảnh cho tài khoản này.' };
   if (a.checkpoint) return { key: 'cp', on: false, cls: 'check', icon: '🛡', label: 'Bị checkpoint', text: `Meta bắt xác minh từ ${fmtDay(a.checkpoint)}. Tool không dùng tài khoản này nữa.${/Meta bắt xác minh/.test(a.lastError || '') ? '' : ' ' + esc(a.lastError || '')}` };
   if (!a.enabled) return { key: 'off', on: false, cls: 'off', icon: '⏻', label: 'Đã tắt', text: 'Tài khoản không nhận việc cho tới khi bạn bật lại.' };
@@ -636,7 +636,7 @@ function accInfo(a) {
   if (b && b.reason === 'error') return { key: 'check', on: false, cls: 'check', icon: '⚠', label: 'Cần kiểm tra', text: `Lỗi 3 prompt liên tiếp: ${esc(String(b.msg || '').split('\n')[0].slice(0, 140))}. Tự bật lại lúc ${fmtDay(b.until)}.` };
   if (b && b.reason === 'proxy') return { key: 'check', on: false, cls: 'check', icon: '⚠', label: 'Lỗi proxy', text: `${esc(b.msg)}. Tool tự dò lại lúc ${fmtDay(b.until).slice(0, 5)}, vào được là chạy tiếp. Proxy hỏng hẳn thì bấm Sửa proxy.` };
   if (b && b.afterReset) return { key: 'wait', on: false, cls: 'wait', icon: '♻', label: 'Vừa đặt lại Muse', text: `Nghỉ tới ${fmtDay(b.until).slice(0, 5)} cho Muse ổn định rồi tự nhận prompt.` };
-  if (b && b.reason === 'busy') return { key: 'wait', on: false, cls: 'wait', icon: '🕒', label: `${b.busyLate ? 'Chờ video trễ' : 'Muse quá tải'}, nghỉ tới ${fmtDay(b.until).slice(0, 5)}`, text: b.busyLate ? 'Muse có thể còn tạo dở một video. Tài khoản nghỉ để video tới trễ không bị lưu nhầm sang prompt khác.' : 'Muse báo quá tải ở 3 prompt liên tiếp. Tài khoản tự chạy lại, bạn không cần làm gì.' };
+  if (b && b.reason === 'busy') return { key: 'wait', on: false, cls: 'wait', icon: '🕒', label: `${b.fault ? 'Trang lỗi' : 'Vừa bỏ ngang'}, nghỉ tới ${fmtDay(b.until).slice(0, 5)}`, text: `${b.fault ? `Tool đã tải lại trang và thử lần nữa mà vẫn lỗi: ${esc(String(a.lastError || '').split('\n')[0].slice(0, 140))}.` : 'Bạn vừa dừng hoặc bỏ qua một video, Muse có thể vẫn đang tạo dở.'} Hết giờ nghỉ tài khoản tự chạy lại.` };
   if (b) {
     const why = b.reason === 'quota' ? `Đã dùng ${b.used}% hạn mức tuần, chạm mức tự tắt ${state.settings.usageLimit}%.` : b.week ? 'Muse báo hết lượt tạo video tuần này.' : 'Muse báo hết lượt tạo.';
     const W = { key: 'wait', on: false, cls: 'wait', icon: '🕒' };
@@ -647,6 +647,7 @@ function accInfo(a) {
     return { ...W, label: `Tự bật lại ${fmtLeft(b.until)}`, text: `${why} Tự bật lại lúc ${fmtDay(b.until)}, bạn không cần làm gì.` };
   }
   if (a.status === 'exhausted') return { key: 'wait', on: false, cls: 'wait', icon: '🕒', label: 'Hết hạn mức', text: a.resetOn ? `Reset hạn mức vào ${fmtDay(a.resetOn)}. Tool tự kiểm tra lại.` : 'Tool tự kiểm tra lại 6 tiếng một lần.' };
+  if (a.holding) return { key: 'run', on: true, cls: 'run', icon: '⏳', label: 'Chờ video đã gửi', text: 'Tài khoản đang giữ một prompt đã gửi, tool sẽ quay lại khung chat để chờ tiếp.' };
   const warn = a.strikes ? `Vừa lỗi ${a.strikes}/3 prompt liên tiếp: ${esc(String(a.lastError || '').slice(0, 120))}` : a.over ? 'Bạn đã bật dù quá mức tự tắt, chạy tới khi Muse từ chối.' : a.status === 'new' ? 'Chưa kiểm tra hạn mức, tool sẽ đọc khi nhận việc.' : 'Đang chờ nhận prompt.';
   return { key: 'ready', on: true, cls: 'ok', icon: '✓', label: 'Sẵn sàng', text: warn };
 }
@@ -1823,13 +1824,12 @@ function togglePause() {
   });
 }
 const reviewed = (id) => post(`/api/jobs/${id}/reviewed`).then(() => refresh(true));
-const waitJob = (id) => post(`/api/jobs/${id}/wait`).then((r) => { if (r) toast(`Chờ tới ${fmtDay(r.until).slice(0, 5)}`); refresh(true); });
 async function skipJob(id) {
-  if (!(await askConfirm('Bỏ qua lượt này?', `Prompt chuyển cho tài khoản khác tạo lại. Tài khoản này nghỉ ${state.settings.busyRestMin} phút để video tới trễ không bị lưu nhầm; video đó chỉ còn trong khung chat Muse.`))) return;
+  if (!(await askConfirm('Bỏ qua lượt này?', `Tool nhắn Muse huỷ prompt này rồi chuyển cho tài khoản khác tạo lại. Nếu Muse đã vẽ gần xong thì vẫn có thể tốn hạn mức 2 lần.`))) return;
   post(`/api/jobs/${id}/skip`).then((r) => { if (r) toast('Đã bỏ qua'); refresh(true); });
 }
 async function stopJob(id) {
-  if (!(await askConfirm('Dừng mục đang tạo?', 'Tool ngừng chờ Muse và đánh dấu mục là "Đã dừng" (bấm Thử lại để chạy lại). Lượt đã gửi sang Muse vẫn có thể bị tính vào hạn mức.'))) return;
+  if (!(await askConfirm('Dừng mục đang tạo?', 'Tool nhắn Muse huỷ, ngừng chờ và đánh dấu mục là "Đã dừng" (bấm Thử lại để chạy lại). Lượt đã gửi sang Muse vẫn có thể bị tính vào hạn mức.'))) return;
   try { await api(`/api/jobs/${id}/stop`, { json: {} }); toast('Đã dừng'); } catch (e) { toast(e.message, true); }
   refresh(true);
 }
@@ -1842,7 +1842,14 @@ function waitWhy() {
   if (!state.accounts.some(isOn)) return '⚠ ' + noAccWhy();
   return '🕒 Đang chờ tài khoản rảnh';
 }
-function jobSig(j, pos) { return [j.status === 'queued' ? waitWhy() : '', j.status, j.nlog, j.accountName, j.error, j.file, !!j.review, j.wait ? j.wait.until : 0, pos].join('|'); }
+// Mục đã gửi nhưng tool chưa quay lại chờ được: đang vướng gì.
+function holdWhy(j) {
+  const a = state.accounts.find((x) => x.id === j.at), i = a && accInfo(a);
+  if (state.settings.paused || state.hold) return waitWhy();
+  if (!a) return '🕒 Đang chờ quay lại Muse';
+  return a.holding && i.key === 'run' ? '🕒 Sắp quay lại khung chat' : `${i.icon} Tài khoản: ${i.label}`;
+}
+function jobSig(j, pos) { return [j.status === 'queued' ? (j.at ? holdWhy(j) : waitWhy()) : '', j.sentAt, j.ending, j.status, j.nlog, j.accountName, j.error, j.file, !!j.review, j.wait ? waitText(j.wait) : 0, pos].join('|'); }
 const ICON = {
   stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
   del: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>',
@@ -1876,13 +1883,16 @@ function jobHTML(j, pos) {
   acts.push(ib('', 'info', 'Xem chi tiết: prompt, ảnh gốc, nhật ký', `showDetail('${j.id}')`));
   const top = `<div class="ov-top"><span class="pill ${JCLS[j.status]}">${j.stopped ? 'Đã dừng' : JS[j.status]}</span><div class="acts">${acts.join('')}</div></div>`;
   const bot = `<div class="ov-bot">${img ? `<img src="${imgUrl}">` : ''}<span>${esc(j.prompt)}</span></div>`;
+  const waitBtns = `<div style="display:flex;flex-wrap:wrap;gap:6px;justify-content:center"><button class="sm" title="Mở khung chat Muse của tài khoản này để xem" onclick="openMuse('${j.accountId}')">🌐 Mở xem</button><button class="sm" title="Huỷ ở tài khoản này, chuyển cho tài khoản khác" onclick="skipJob('${j.id}')">Bỏ qua</button></div>`;
   let media;
   if (j.status === 'done' && isImg) media = `<div class="media img-out"><img src="${fileUrl(j)}" loading="lazy" onload="showRes(this,'${j.id}')" onclick="zoom(this.src)" title="Bấm để xem lớn">${top}${bot}</div>`;
   else if (j.status === 'done') media = `<div class="media"><video data-src="${fileUrl(j)}#t=0.5" preload="metadata" playsinline onloadedmetadata="showRes(this,'${j.id}')"></video>
       ${top}<button class="play" title="Phát" onclick="playVid(this)">${ICON.play}</button>${bot}</div>`;
-  else if (j.status === 'running' && j.wait) media = `<div class="media">${top}<div class="st"><div>⏳ Muse quá tải, đang tự thử lại (lần ${j.wait.n})</div><div class="small">Chờ tới ${fmtDay(j.wait.until).slice(0, 5)}</div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;justify-content:center"><button class="sm" title="Mở khung chat Muse của tài khoản này để xem" onclick="openMuse('${j.accountId}')">🌐 Mở xem</button><button class="sm" onclick="waitJob('${j.id}')">+${state.settings.busyWaitMin} phút</button><button class="sm" onclick="skipJob('${j.id}')">Bỏ qua</button></div></div>${bot}</div>`;
-  else if (j.status === 'running') media = `<div class="media">${top}<div class="st"><div class="spin"></div><div>Muse đang tạo ${name}…</div><div class="small" data-since="${j.startedAt}"></div></div>${bot}</div>`;
+  else if (j.status === 'running' && j.ending) media = `<div class="media">${top}<div class="st"><div class="spin"></div><div>Ngừng tạo ${name}</div><div class="small">${esc(j.ending.slice(0, 160))}</div></div>${bot}</div>`;
+  else if (j.status === 'running' && !j.sentAt) media = `<div class="media">${top}<div class="st"><div class="spin"></div><div>Đang mở Muse…</div><div class="small">Chưa gửi prompt</div></div>${bot}</div>`;
+  else if (j.status === 'running' && j.wait) media = `<div class="media">${top}<div class="st"><div>⏳ ${esc(waitText(j.wait))}</div><div class="small">Đã chờ <span data-since="${j.sentAt}"></span></div>${waitBtns}</div>${bot}</div>`;
+  else if (j.status === 'running') media = `<div class="media">${top}<div class="st"><div class="spin"></div><div>Muse đang tạo ${name}…</div><div class="small" data-since="${j.sentAt}"></div></div>${bot}</div>`;
+  else if (j.status === 'queued' && j.at) media = `<div class="media q">${top}<div class="st"><div>${holdWhy(j)}</div><div class="small">Prompt đã gửi, tool chờ lấy video ở tài khoản này</div>${waitBtns}</div>${bot}</div>`;
   else if (j.status === 'queued') media = `<div class="media q">${top}<div class="st">${esc(waitWhy())}<div class="small">Thứ tự ${pos} trong hàng chờ</div></div>${bot}</div>`;
   else if (j.stopped) media = `<div class="media e">${top}<div class="st">⏹ Đã dừng<div class="small">Bấm Thử lại để chạy lại</div></div>${bot}</div>`;
   else media = `<div class="media e">${top}<div class="st">⚠️ Không tạo được ${name}<div class="err-msg">${esc(j.error || '')}</div><button class="sm" onclick="editRetry('${j.id}')">✏️ Sửa &amp; thử lại</button></div>${bot}</div>`;
@@ -2088,7 +2098,7 @@ function renderBadges() {
   // Muse từ chối sớm hơn mức tự tắt đang đặt: gợi ý mức mới, người dùng quyết định.
   const L = state.limitSeen, lim0 = state.settings.usageLimit, html = L && L.ask && !state.settings.usageAuto ? `⚠ Gần đây Muse từ chối ở khoảng <b>${L.pct}%</b> (${L.n} tài khoản)${lim0 ? `, sớm hơn mức tự tắt ${lim0}% bạn đang đặt` : ''}.<span style="flex:1"></span><button class="sm primary" onclick="setLimit(${L.pct})">Đổi thành ${L.pct}%</button><button class="sm" onclick="post('/api/settings',{keepLimit:true}).then(()=>refresh(true))">${lim0 ? `Giữ ${lim0}%` : 'Để sau'}</button>` : '';
   document.querySelectorAll('.lim-note').forEach((el) => { if (el.dataset.h !== html) { el.dataset.h = html; el.innerHTML = html; } el.hidden = !html; });
-  const W = state.accounts.filter((a) => a.warn), whtml = W.length ? `<span>⚠ <b>${W.length} tài khoản cần bạn kiểm tra:</b> ${W.slice(0, 3).map((a) => `${esc(a.name)} (${a.warn.login ? 'mất đăng nhập' : 'lỗi lạ: ' + esc(a.warn.msg.slice(0, 90))})`).join(' · ')}${W.length > 3 ? ` · và ${W.length - 3} tài khoản khác` : ''}</span><span style="flex:1"></span><button class="sm primary" onclick="go('accounts')">Xem tài khoản</button><button class="sm" onclick="post('/api/accounts/warn-seen').then(()=>refresh(true))">Đã xem</button>` : '';
+  const W = state.accounts.filter((a) => a.warn), whtml = W.length ? `<span>⚠ <b>${W.length} tài khoản cần bạn kiểm tra:</b> ${W.slice(0, 3).map((a) => `${esc(a.name)} (${a.warn.login ? 'mất đăng nhập' : esc(a.warn.msg.slice(0, 90))}${a.warn.no ? `, ở prompt #${a.warn.no}` : ''}, lúc ${fmtDay(a.warn.at).slice(0, 5)})`).join(' · ')}${W.length > 3 ? ` · và ${W.length - 3} tài khoản khác` : ''}</span><span style="flex:1"></span><button class="sm primary" onclick="go('accounts')">Xem tài khoản</button><button class="sm" onclick="post('/api/accounts/warn-seen').then(()=>refresh(true))">Đã xem</button>` : '';
   document.querySelectorAll('.acc-note').forEach((el) => { if (el.dataset.h !== whtml) { el.dataset.h = whtml; el.innerHTML = whtml; } el.hidden = !whtml; });
   const S = state.limitStats || {}, per = (x) => `trung bình ${String(x.videos).replace('.', ',')} video/tài khoản (${x.n} tài khoản)`;
   $('limStat').hidden = !S.now && !S.prev;
@@ -2121,7 +2131,7 @@ $('usageLimit').onchange = () => post('/api/settings', { usageLimit: $('usageLim
 const setAuto = (on) => post('/api/settings', { usageAuto: on }).then(() => { toast(on ? 'Đã bật Tự động' : 'Đã chuyển sang tự đặt mức %'); refresh(true); });
 const setLimit = (n) => post('/api/settings', { usageLimit: n }).then(() => { toast(`Đã đổi mức tự tắt thành ${n}%`); refresh(true); });
 $('timeoutMin').onchange = () => post('/api/settings', { timeoutMin: $('timeoutMin').value });
-for (const k of ['busyRestMin', 'busyWaitMin', 'busyRetry']) $(k).onchange = () => post('/api/settings', { [k]: $(k).value }).then(() => { toast('Đã lưu'); refresh(true); });
+for (const k of ['busyRestMin', 'busyRetry']) $(k).onchange = () => post('/api/settings', { [k]: $(k).value }).then(() => { toast('Đã lưu'); refresh(true); });
 $('warnOutputGB').onchange = () => post('/api/settings', { warnOutputGB: $('warnOutputGB').value }).then(() => { toast('Đã lưu'); refresh(true); });
 $('wrapPrompt').onchange = () => post('/api/settings', { wrapPrompt: $('wrapPrompt').checked }).then(() => toast('Đã lưu'));
 $('notify').onchange = () => post('/api/settings', { notify: $('notify').checked }).then(() => toast('Đã lưu'));
@@ -2153,7 +2163,7 @@ async function refresh(force) {
   $('limHelp').textContent = (auto ? `Chạy tới khi Muse báo hết lượt tuần thì tự tắt.${state.limitSeen ? ` Gần đây Muse từ chối ở khoảng ${state.limitSeen.pct}%.` : ''}` : 'Dùng tới mức này thì tự tắt, dù Muse chưa từ chối. Để 0 là không tự tắt theo hạn mức.') + ' Từ ngày reset, tool kiểm tra mỗi 1 tiếng, thấy hạn mức về thì tự bật.';
   if (document.activeElement !== $('usageLimit')) $('usageLimit').value = state.settings.usageLimit ?? 60;
   if (document.activeElement !== $('timeoutMin')) $('timeoutMin').value = state.settings.timeoutMin;
-  for (const k of ['busyRestMin', 'busyWaitMin', 'busyRetry']) if (document.activeElement !== $(k)) $(k).value = state.settings[k];
+  for (const k of ['busyRestMin', 'busyRetry']) if (document.activeElement !== $(k)) $(k).value = state.settings[k];
   if (document.activeElement !== $('warnOutputGB')) $('warnOutputGB').value = state.settings.warnOutputGB || 0;
   $('showBrowser').checked = !state.settings.headless;
   $('wrapPrompt').checked = state.settings.wrapPrompt !== false;

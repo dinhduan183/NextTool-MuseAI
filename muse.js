@@ -5,6 +5,7 @@ const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
 const { readReply, readBusy, readOthers } = require('./reply');
+const { withCode, askText, cancelText, OWN, matchChat, STILL, LOST } = require('./match');
 const { proxyOpt, gotoVia } = require('./proxy');
 
 const MUSE_URL = 'https://muse.ai/';
@@ -13,6 +14,7 @@ const FILE_SEL = 'input[type=file]';
 // Màn hình đăng nhập của Muse: thấy đúng màn hình này mới kết luận mất đăng nhập.
 const LOGIN_TEXT = /Dùng email hoặc số di động|Tiếp tục bằng (Facebook|Instagram)|Continue with (Facebook|Instagram)|Use (your )?(email|mobile)/i;
 const CHAT_WAIT = 30000; // chờ ô chat hiện
+const POLL = 3000; // nhịp đọc khung chat khi chờ kết quả
 const RESET_WAIT = 3 * 60000; // chờ Muse dựng lại xong sau khi đặt lại
 // User-agent khớp hệ điều hành đang chạy (Windows / macOS / Linux).
 const USER_AGENT = `Mozilla/5.0 (${
@@ -125,6 +127,12 @@ async function placeWide(page, slot, slots) {
   await cdp.send('Browser.setWindowBounds', { windowId, bounds: { left: scr.x + left, top: scr.y + top, width: w, height: scr.h - (tight ? (slots - 1) * 60 : 0) } });
   await cdp.detach().catch(() => {});
 }
+// Không bấm được ô chat: nói rõ cái gì đang che, để người dùng biết đường xử lý.
+function clickFault(e) {
+  if (!/Timeout/.test(e.message)) return e;
+  const by = /(<[^\n]{1,200}?>)[^\n]*intercepts pointer events/.exec(e.message);
+  return new Error(`Không bấm được ô chat của Muse${by ? `, đang bị che bởi ${by[1]}` : ' sau 10 giây'}`);
+}
 const CONFIRM_WAIT = 5; // giây đếm ngược trước khi bấm xác nhận Đặt lại, để người dùng kịp huỷ
 const cancelled = () => Object.assign(new Error('Đã huỷ đặt lại, chưa xoá gì'), { cancelled: true });
 
@@ -179,11 +187,7 @@ class MuseSession {
         }
         await gotoVia(page, MUSE_URL, this.account.proxy);
         if (show && this.step) await this.say(this.step);
-        await this.waitChat(page);
-        // Ô chat hiện trước khi Muse kết nối xong; gửi sớm sẽ bị nuốt mất.
-        await page.getByText(/Đã kết nối|Connected/).first().waitFor({ state: 'visible', timeout: 40000 }).catch(() => {});
-        await page.waitForTimeout(2000);
-        await this.keepCookies();
+        await this.settle(page);
         return;
       } catch (e) {
         const mine = this.context === ctx; // khác = nơi khác đã đóng phiên này (dừng, bỏ qua, tắt tool) → không mở lại
@@ -198,6 +202,20 @@ class MuseSession {
         if (!mine || attempt >= 2 || /cookie/i.test(e.message)) throw e;
       }
     }
+  }
+
+  async settle(page) {
+    await this.waitChat(page);
+    // Ô chat hiện trước khi Muse kết nối xong; gửi sớm sẽ bị nuốt mất.
+    await page.getByText(/Đã kết nối|Connected/).first().waitFor({ state: 'visible', timeout: 40000 }).catch(() => {});
+    await page.waitForTimeout(2000);
+    await this.keepCookies();
+  }
+  // Tải lại trang trong cùng phiên.
+  async refresh() {
+    await this.keepCookies();
+    await gotoVia(this.page, MUSE_URL, this.account.proxy);
+    await this.settle(this.page);
   }
 
   // Muse tự đổi cookie đăng nhập trong lúc dùng → lưu bản mới. Chỉ lưu khi trang đang ở ô chat (còn đăng nhập)
@@ -246,14 +264,16 @@ class MuseSession {
   }
 
   // Gửi prompt, xác nhận ô nhập đã được xoá (tin đã đi); thử lại tối đa 3 lần.
-  async sendPrompt(prompt, log) {
+  // onEnter: gọi ngay trước khi bấm gửi, từ lúc đó Muse có thể đã nhận.
+  async sendPrompt(prompt, log, onEnter = () => {}) {
     const box = this.page.locator(INPUT_SEL).first();
     for (let attempt = 1; attempt <= 3; attempt++) {
       await this.dismissDialogs(log);
-      await box.click({ timeout: 10000 });
+      await box.click({ timeout: 10000 }).catch((e) => { throw clickFault(e); });
       await box.fill('');
       await this.page.keyboard.insertText(prompt);
       await this.page.waitForTimeout(500);
+      onEnter();
       await box.press('Enter');
       const sent = await this.page
         .waitForFunction((sel) => !document.querySelector(sel)?.value.trim(), INPUT_SEL, { timeout: 6000 })
@@ -263,7 +283,7 @@ class MuseSession {
       log(`Muse chưa nhận tin nhắn, thử gửi lại (${attempt}/3)`);
       await this.page.waitForTimeout(4000);
     }
-    throw new Error('Muse không nhận tin nhắn (đã thử gửi 3 lần)');
+    throw Object.assign(new Error('Muse không nhận tin nhắn (đã thử gửi 3 lần)'), { notSent: true });
   }
 
   // Chờ ô chat nhận đủ ảnh và nút Gửi bật lên, để không gửi prompt khi còn thiếu ảnh.
@@ -461,84 +481,86 @@ class MuseSession {
     if (win) await win.close().catch(() => {});
   }
 
-  // Đánh dấu bong bóng tin nhắn chứa prompt vừa gửi (cái cuối cùng trong trang).
-  async markSentMessage(prompt, marker) {
-    return this.page.evaluate(
-      ({ prompt, marker }) => {
-        const norm = (s) => s.replace(/\s+/g, ' ').trim();
-        const want = norm(prompt);
-        const box = document.querySelector('textarea[placeholder]');
-        const hits = [...document.querySelectorAll('body *')].filter(
-          (el) =>
-            el.children.length === 0 || [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())
-        ).filter((el) => !el.contains(box) && el !== box && norm(el.textContent || '') === want);
-        if (!hits.length) return false;
-        document.querySelectorAll(`[data-tm-sent]`).forEach((e) => e.removeAttribute('data-tm-sent'));
-        hits[hits.length - 1].setAttribute('data-tm-sent', marker);
-        return true;
-      },
-      { prompt, marker }
-    );
+  // Đọc cả khung chat theo thứ tự từ trên xuống → [{ text, own }, { video: id }, { image: src }], xem matchChat.
+  // sents: nguyên văn các tin nhắn đã gửi mà không có mã (ảnh, hoặc prompt gửi từ bản cũ).
+  async scan(sents) {
+    return this.page.evaluate(({ sents, OWN }) => {
+      const norm = (s) => s.replace(/\s+/g, ' ').trim();
+      const own = new RegExp(OWN), want = new Set(sents.map(norm)), longest = Math.max(0, ...[...want].map((x) => x.length));
+      const SKIP = '[data-hatch-avatar-host],[data-testid^="hatch-status-panel"],[role="complementary"],[role="dialog"],form,textarea,script,style,noscript,tm-label';
+      const BOX = '[data-testid="hatch-chat-attachment-presentation-video"]';
+      const ev = [];
+      let buf = '', block = null;
+      const flush = () => { if (norm(buf)) { const t = buf.replace(/[^\S\n]+/g, ' ').trim(); ev.push({ text: t, own: want.has(norm(t)) || own.test(norm(t)) }); } buf = ''; };
+      const mark = (el) => { if (!el.dataset.tmV) el.dataset.tmV = String((window.__tmV = (window.__tmV || 0) + 1)); return el.dataset.tmV; };
+      const blockOf = (el) => { while (el.parentElement && getComputedStyle(el).display.startsWith('inline')) el = el.parentElement; return el; };
+      (function walk(node) {
+        for (const n of node.childNodes) {
+          if (n.nodeType === 3) {
+            if (!n.textContent.trim()) { if (buf) buf += ' '; continue; }
+            const p = n.parentElement;
+            if (p.offsetParent === null) continue;
+            const b = blockOf(p);
+            if (b !== block) { flush(); block = b; }
+            buf += n.textContent;
+          } else if (n.nodeType === 1) {
+            if (n.matches(SKIP)) continue;
+            if (n.tagName === 'BR') { buf += '\n'; continue; }
+            if (n.matches(BOX)) { flush(); ev.push({ video: mark(n) }); continue; }
+            if (n.tagName === 'VIDEO') { if ((n.currentSrc || n.src) && n.readyState >= 1 && n.duration > 0) { flush(); ev.push({ video: mark(n) }); } continue; }
+            if (n.tagName === 'IMG') { // ảnh Muse tạo ra nằm trong nút "Mở hình ảnh đã tạo …"
+              const btn = n.closest('button,[role="button"]');
+              if (btn && n.complete && n.naturalWidth && /hình ảnh đã tạo|generated image/i.test(btn.getAttribute('aria-label') || '')) { flush(); ev.push({ image: n.currentSrc || n.src }); }
+              continue;
+            }
+            if (want.size && n.textContent.length <= longest * 2 + 50 && want.has(norm(n.textContent)) && !n.querySelector('img,video,button,' + BOX)) { flush(); ev.push({ text: norm(n.textContent), own: true }); continue; }
+            walk(n);
+          }
+        }
+      })(document.body);
+      flush();
+      return ev;
+    }, { sents, OWN });
   }
 
-  // Video trong khung chat, nằm SAU tin nhắn đã đánh dấu, đã tải được metadata.
-  async videosAfterMarker(marker) {
-    return this.page.evaluate((marker) => {
-      const anchor = document.querySelector(`[data-tm-sent="${marker}"]`);
-      if (!anchor) return { videos: [], images: [], reply: '' };
-      const after = (n) => anchor.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING;
-      const outside = (el) =>
-        !el.closest('[data-hatch-avatar-host]') &&
-        !el.closest('[data-testid^="hatch-status-panel"]') &&
-        !el.closest('[role="complementary"]') &&
-        !el.closest('[role="dialog"]') &&
-        !el.closest('form') &&
-        !el.closest('textarea');
-      const videos = [...document.querySelectorAll('video')]
-        .filter((v) => outside(v) && after(v) && (v.currentSrc || v.src) && v.readyState >= 1 && v.duration > 0)
-        .map((v) => v.currentSrc || v.src);
-      // Muse chỉ hiện ảnh xem trước, rê chuột vào mới gắn thẻ <video> → đánh dấu các ô video chưa có thẻ đó để rê chuột vào.
-      document.querySelectorAll('[data-tm-hover]').forEach((e) => e.removeAttribute('data-tm-hover'));
-      let pending = 0;
-      document.querySelectorAll('[data-testid="hatch-chat-attachment-presentation-video"]').forEach((a) => {
-        if (outside(a) && after(a) && !a.querySelector('video')) {
-          a.setAttribute('data-tm-hover', '1');
-          pending++;
-        }
-      });
-      // Ảnh Muse tạo ra: nằm trong nút "Mở hình ảnh đã tạo …" (ảnh tham chiếu mình tải lên không có nhãn này).
-      const images = [...document.querySelectorAll('img')]
-        .filter((i) => {
-          if (!outside(i) || !after(i) || !i.complete || !i.naturalWidth) return false;
-          const b = i.closest('button,[role="button"]');
-          return !!b && /hình ảnh đã tạo|generated image/i.test(b.getAttribute('aria-label') || '');
-        })
-        .map((i) => i.currentSrc || i.src);
-      // Chữ Muse trả lời sau tin nhắn của mình (để hiện trong nhật ký).
-      const parts = [];
-      const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-      let n;
-      while ((n = w.nextNode())) {
-        const t = n.textContent.trim();
-        if (t && after(n) && n.parentElement && outside(n.parentElement) && n.parentElement.offsetParent !== null) parts.push(t);
-      }
-      return { videos, images, pending, reply: parts.join(' ').slice(-20000) };
-    }, marker);
+  // Tải một video trong khung chat. Muse chỉ hiện ảnh xem trước, rê chuột vào mới gắn thẻ <video>. Chưa tải được thì trả về null.
+  async grabVideo(id) {
+    const box = this.page.locator(`[data-tm-v="${id}"]`);
+    const src = () => box.evaluate((el) => { const v = el.tagName === 'VIDEO' ? el : el.querySelector('video'); return v && v.readyState >= 1 && v.duration > 0 ? v.currentSrc || v.src : null; }, null, { timeout: 3000 }).catch(() => null);
+    let s = await src();
+    for (let i = 0; !s && i < 8; i++) {
+      if (i % 4 === 0) await box.hover({ timeout: 5000 }).catch(() => {});
+      await this.page.waitForTimeout(1000);
+      s = await src();
+    }
+    return s ? this.grab(s) : null;
+  }
+  async grab(src) {
+    await this.page.waitForTimeout(1500); // chờ blob tải xong
+    const { b64, type } = await this.page.evaluate(async (src) => {
+      const blob = await (await fetch(src)).blob();
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+      return { b64: btoa(bin), type: blob.type };
+    }, src);
+    const buf = Buffer.from(b64, 'base64');
+    return buf.length < 10000 ? null : { buf, type };
   }
 
   // Muse dừng và hỏi có muốn thử lại: bấm nút "Thử tạo lại…" mới nhất sau tin nhắn của mình; không có nút hoặc bấm không ăn thì nhắn tin.
   // changed() = khung chat đã có chữ mới sau khi bấm.
-  async retryHere(marker, what, changed, log) {
+  async retryHere(what, changed, log) {
     const page = this.page;
     await this.dismissDialogs(log);
-    const has = await page.evaluate((marker) => {
+    const has = await page.evaluate((OWN) => {
       document.querySelectorAll('[data-tm-retry]').forEach((e) => e.removeAttribute('data-tm-retry'));
-      const anchor = document.querySelector(`[data-tm-sent="${marker}"]`);
-      const b = anchor && [...document.querySelectorAll('button')].filter((x) => anchor.compareDocumentPosition(x) & Node.DOCUMENT_POSITION_FOLLOWING
+      const own = new RegExp(OWN), mine = [...document.querySelectorAll('body *')].filter((e) => [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim()) && own.test(e.textContent.replace(/\s+/g, ' ').trim())).pop();
+      const b = [...document.querySelectorAll('button')].filter((x) => (!mine || mine.compareDocumentPosition(x) & Node.DOCUMENT_POSITION_FOLLOWING)
         && !x.disabled && /^(Thử (tạo )?lại|Try again|Retry)/i.test(x.innerText.trim())).pop();
       if (b) b.setAttribute('data-tm-retry', '1');
       return !!b;
-    }, marker);
+    }, OWN);
     if (has && (await page.locator('[data-tm-retry]').click({ timeout: 5000 }).then(() => true, () => false))) {
       for (let i = 0; i < 10; i++) {
         await page.waitForTimeout(1000);
@@ -548,40 +570,107 @@ class MuseSession {
     log('Không bấm được nút thử lại, nhắn tin cho Muse');
     await this.sendPrompt(`Thử tạo lại ${what} ngay`, log);
   }
-
-  async generate({ kind = 'video', prompt, images = [], outDir, fileBase, timeoutMs, log, onSent = () => {}, onResent = () => {}, waitUntil = () => 0, busyRetry = 0, onRetry = () => {} }) {
-    const what = kind === 'image' ? 'ảnh' : 'video';
-    await this.open();
-    const page = this.page;
-    const marker = fileBase;
-    this.lastReply = '';
-
-    if (images.length) {
-      log(`Đính ${images.length} ảnh tham chiếu`);
-      await page.setInputFiles(FILE_SEL, images);
-      await this.waitAttached(images.length);
-    }
-
-    await this.sendPrompt(prompt, log);
-    onSent(); // từ đây Muse có thể đang tạo: bỏ ngang thì video vẫn có thể tới trễ
-    log(`Đã gửi prompt, đang chờ Muse tạo ${what}…`);
-
-    let deadline = Date.now() + timeoutMs;
-    const markDeadline = Date.now() + 30000;
-    let marked = false;
-    let found = null, many = false;
-    let lastReply = '';
-    let stable = 0; // số lần liên tiếp câu trả lời không đổi
-    let resent = 0; // số lần Muse báo quá tải và đã tự gửi lại yêu cầu
+  // Gửi 1 prompt rồi chờ tới khi có kết quả rõ ràng: có video/ảnh thì trả về { file, size, review, old }, Muse từ chối thì báo lỗi
+  // "Muse không tạo …". Không có hạn giờ: Muse im lặng quá askMs thì tải lại trang, nhắn hỏi rồi chờ tiếp.
+  // me = { code, sent, prompt }. resume = prompt đã gửi từ trước, chỉ quay lại khung chat để chờ.
+  // halt() = null, hoặc lý do ngừng chờ: 'stop' | 'skip' | 'taken' (đã có video từ tài khoản khác) | 'quit' (tắt tool).
+  // debt = các prompt cũ tài khoản còn nợ: { list(), want(d), got(d, file), drop(d), told(codes) }.
+  async generate({ kind = 'video', me, resume = false, images = [], outDir, fileBase, askMs, restMs, busyRetry = 0, log, halt = () => null, debt, onEnter = () => {}, onSent = () => {}, onUnsent = () => {}, onWait = () => {}, onSteady = () => {} }) {
+    const what = kind === 'image' ? 'ảnh' : 'video', isImg = kind === 'image';
+    const text = withCode(me.sent, me.code);
     const norm = (s) => s.replace(/\s+/g, ' ').trim();
-    const clean = (raw) => {
-      // Bỏ mọi chỗ lặp lại prompt của mình (Muse có thể hiện lại prompt sau tin nhắn), chỉ giữ chữ Muse trả lời.
-      const r = norm(raw).split(norm(prompt)).join(' ');
-      return norm(r).replace(/^[\s👍]+/u, '').replace(/\s*(Nhắn tin|Message)$/i, '').trim();
-    };
-    // Sau khi thử lại tại chỗ chỉ xét chữ Muse trả lời MỚI, không đọc lại câu báo quá tải cũ (bỏ mốc giờ vì nó tự đổi).
-    let retried = 0, base = '';
     const noTime = (t) => norm(t.replace(/\b\d{1,2}:\d{2}\b/g, ' '));
+    let entered = resume;
+    // Người dùng dừng / bỏ qua: nhắn Muse huỷ rồi mới thôi, để Muse không để dành prompt này trả vào lượt sau.
+    const check = async () => {
+      const why = halt();
+      if (!why) return;
+      let told = false;
+      if (entered && why !== 'quit') {
+        log('Nhắn Muse huỷ yêu cầu này');
+        told = await Promise.race([this.sendPrompt(cancelText(me.code ? [me.code] : [], what), log).then(() => true, () => false), new Promise((r) => setTimeout(() => r(false), 20000))]);
+      }
+      if (!this.context || halt() === 'quit') await this.close();
+      throw Object.assign(new Error('Đã ngừng chờ'), { halt: why, told });
+    };
+    const write = (got, dir, base) => {
+      const ext = isImg ? ({ 'image/png': '.png', 'image/jpeg': '.jpg' }[got.type] || '.webp') : '.mp4';
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, `${base}${ext}`);
+      fs.writeFileSync(file, got.buf);
+      return { file, size: got.buf.length };
+    };
+    const misses = new Map(); // video chưa tải được → số lần đã thử
+    const fetchVideo = async (id) => {
+      const got = await this.grabVideo(id);
+      if (!got) misses.set(id, (misses.get(id) || 0) + 1);
+      return got;
+    };
+    const read = async () => matchChat(await this.scan([me.sent, ...debt.list().map((d) => d.sent)].filter(Boolean)), me, debt.list());
+    // Muse trả dồn cả video của prompt cũ: đưa về đúng prompt đó. Trả về kết quả nếu video cũ chính là của prompt đang làm.
+    const collect = async (r) => {
+      for (const { d, id, review } of r.debts) {
+        if (!debt.list().some((x) => x.code === d.code && x.id === d.id) || (misses.get(id) || 0) >= 3) continue;
+        const to = debt.want(d);
+        if (!to) { debt.drop(d); continue; }
+        const got = await fetchVideo(id);
+        if (!got) continue;
+        const f = { ...write(got, to.dir, to.base), review: review ? 'Muse gửi nhiều video cùng lúc, tool ghép theo thứ tự' : null };
+        debt.drop(d);
+        if (to.mine) return { ...f, old: true };
+        debt.got(d, f);
+      }
+      return null;
+    };
+
+    await this.open();
+    await check();
+
+    if (!resume) {
+      if (!isImg && debt.list().length) {
+        const old = await collect(await read());
+        if (old) { log('Muse đã gửi video của prompt này từ lần trước'); return old; }
+        const off = debt.list().filter((d) => d.cancel && !d.told && d.code).map((d) => d.code);
+        if (off.length) {
+          log(`Nhắn Muse huỷ ${off.length} yêu cầu cũ`);
+          await this.sendPrompt(cancelText(off), log).then(() => debt.told(off), () => {});
+          await this.quiet(20000);
+        }
+        await check();
+      }
+      const enter = () => { if (!entered) { entered = true; onEnter(); } };
+      const attach = async () => {
+        if (!images.length) return;
+        log(`Đính ${images.length} ảnh tham chiếu`);
+        await this.page.setInputFiles(FILE_SEL, images);
+        await this.waitAttached(images.length);
+      };
+      // Lỗi trước khi Muse nhận prompt: tải lại trang và thử thêm đúng 1 lần.
+      for (let t = 1; ; t++) {
+        try {
+          await attach();
+          await this.sendPrompt(text, log, enter);
+          break;
+        } catch (e) {
+          await check();
+          if (entered && e.notSent) { entered = false; onUnsent(); }
+          if (t >= 2 || e.proxy || !this.context) throw e;
+          log(`${e.message.split('\n')[0]} → tải lại trang và thử lại 1 lần`);
+          await this.refresh();
+          if (entered) {
+            if ((await read()).anchor >= 0) break; // thật ra đã gửi được
+            entered = false;
+            onUnsent();
+          }
+        }
+      }
+    }
+    onSent();
+    log(resume ? `Quay lại khung chat, chờ tiếp ${what}…` : `Đã gửi prompt${me.code ? ` (mã TM-${me.code})` : ''}, đang chờ Muse tạo ${what}…`);
+
+    const clean = (raw) => norm(norm(raw).split(norm(me.sent)).join(' ')).replace(/^[\s👍]+/u, '').replace(/\s*(Nhắn tin|Message)$/i, '').trim();
+    // Bấm nút thử lại thì không có tin nhắn mới làm mốc: chỉ xét chữ khác với trước lúc bấm (bỏ mốc giờ vì nó tự đổi).
+    let base = '', from = -1, lastReply = '', stable = 0;
     const fresh = (raw) => {
       const r = clean(raw);
       if (!base) return r;
@@ -590,88 +679,116 @@ class MuseSession {
       while (i < base.length && t[i] === base[i]) i++;
       return t.slice(i).trim();
     };
-    while (Date.now() < Math.max(deadline, waitUntil())) {
-      await page.waitForTimeout(3000);
-      if (!marked) {
-        marked = await this.markSentMessage(prompt, marker);
-        if (!marked && Date.now() > markDeadline) break;
-        if (!marked) continue;
-      }
-      const { videos, images: imgs, pending, reply } = await this.videosAfterMarker(marker);
-      const media = kind === 'image' ? imgs : videos;
-      if (kind !== 'image' && !media.length && pending) {
-        await page.locator('[data-tm-hover]').last().hover({ timeout: 5000 }).catch(() => {});
-        continue; // lượt sau (3 giây nữa) thẻ <video> đã được gắn và tải xong
-      }
-      if (reply && noTime(reply) !== noTime(lastReply)) {
-        lastReply = reply;
-        this.lastReply = reply;
-        stable = 0;
-      } else if (reply) stable++;
-      if (media.length) {
-        found = media[media.length - 1];
-        many = kind !== 'image' && media.length + pending > 1; // hiện ra cùng lúc nhiều video: không chắc cái nào của prompt này
-        break;
-      }
-      // Muse đã trả lời xong (chữ đứng yên ~9 giây) mà là lời từ chối → báo lỗi ngay, không chờ hết giờ.
-      const r = fresh(lastReply);
-      const over = r ? readBusy(r) : null;
-      const no = stable >= 3 && r ? readReply(r) : null;
-      if (over && over.waiting && over.resent > resent) { resent = over.resent; onResent(); } // mỗi lần Muse báo gửi lại thì được chờ thêm
-      if (over && !(no && ['limit', 'region', 'content'].includes(no.kind))) {
-        if (over.waiting || !(no || (over.stopped && stable >= 3))) continue; // Muse chưa nói là dừng hẳn
-        log(`Muse trả lời: ${r.slice(0, 1000)}`);
-        if (retried < busyRetry) {
-          retried++;
-          log(`Muse quá tải và dừng → thử lại tại chỗ (${retried}/${busyRetry})`);
-          onRetry();
-          base = noTime(clean(lastReply));
-          await this.retryHere(marker, what, async () => !!fresh((await this.videosAfterMarker(marker)).reply), log);
-          deadline = Date.now() + timeoutMs;
-          lastReply = '';
-          stable = resent = 0;
+    const begun = Date.now();
+    let quiet = resume ? begun - Math.max(0, askMs - 30000) : begun; // lúc Muse nói câu gần nhất; mở lại tool thì hỏi sớm
+    let askAt = 0, asked = 0, lost = 0, resent = 0, busyN = 0, retried = 0, nextTry = 0, looseN = 0, polls = 0, seen = false;
+    for (;;) {
+      await this.page.waitForTimeout(POLL);
+      await check();
+      const r = await read();
+      if (++polls === 5) onSteady();
+      if (r.anchor >= 0) seen = true;
+      else if (!seen && !askAt && Date.now() - begun > 30000) quiet = 0; // không thấy tin nhắn của mình trong khung chat: tải lại và hỏi luôn
+      if (isImg) {
+        // Ảnh không gắn mã: lấy ảnh cuối nằm sau tin nhắn của mình.
+        const src = r.anchor >= 0 && r.images[r.images.length - 1];
+        const got = src && (await this.grab(src));
+        if (got) return { ...write(got, outDir, fileBase), review: null };
+        if (src) throw new Error('File ảnh tải về quá nhỏ, có thể lỗi');
+      } else {
+        const old = await collect(r);
+        if (old) return old;
+        let id = null, review = null;
+        if (r.mine.length) {
+          const m = r.mine[r.mine.length - 1];
+          id = m.id;
+          if (m.review) review = 'Muse gửi nhiều video cùng lúc, tool ghép theo thứ tự';
+        } else if (r.loose.length && ++looseN >= 3) { // chờ thêm 2 nhịp cho Muse kịp ghi chú
+          id = r.loose[r.loose.length - 1];
+          if (r.loose.length > 1) review = 'Muse gửi nhiều video cùng lúc mà không ghi mã';
+          else if (debt.list().length) review = 'Muse không ghi mã, mà tài khoản còn video của prompt khác';
+          else if (readOthers(clean(r.reply))) review = 'Muse không ghi mã và có nhắc tới video khác';
+        }
+        if (id) {
+          const got = await fetchVideo(id);
+          if (got) return { ...write(got, outDir, fileBase), review };
+          if (misses.get(id) % 4 === 0) { log('Chưa tải được video, tải lại trang'); await this.refresh(); }
           continue;
         }
-        const e = new Error(`Muse đang quá tải nên chưa tạo được ${what}${retried ? `, đã thử lại tại chỗ ${retried} lần` : ''}`);
-        e.busy = true;
-        throw e;
       }
-      if (no) {
-        log(`Muse trả lời: ${r.slice(0, 1000)}`);
-        const e = new Error(`Muse không tạo ${what}: ${no.text}`);
-        throw e;
+
+      if (r.from !== from) { from = r.from; base = ''; resent = 0; }
+      if (r.reply && noTime(r.reply) !== noTime(lastReply)) { lastReply = r.reply; this.lastReply = r.reply; stable = 0; if (!askAt) quiet = Date.now(); } else if (r.reply) stable++;
+      // Muse đã trả lời xong (chữ đứng yên ~9 giây) mà là lời từ chối → báo ngay.
+      const said = r.reply ? fresh(r.reply) : '';
+      const over = said ? readBusy(said) : null, no = stable >= 3 && said ? readReply(said) : null;
+      const hard = no && ['limit', 'region', 'content'].includes(no.kind);
+      if (over && over.waiting && over.resent > resent) { resent = over.resent; onWait({ why: 'busy', n: ++busyN }); log(`Muse quá tải và đang tự thử lại (lần ${busyN}) → chờ tiếp`); }
+      if (hard) { log(`Muse trả lời: ${said.slice(0, 1000)}`); throw new Error(`Muse không tạo ${what}: ${no.text}`); }
+      if (over && !over.waiting && stable >= 3 && (no || over.stopped)) {
+        // Muse quá tải, dừng hẳn và hỏi có thử lại không. Prompt vẫn ở lại tài khoản này: thử lại ngay vài lần, sau đó giãn ra.
+        if (!nextTry && retried >= busyRetry) {
+          nextTry = Date.now() + restMs;
+          log(`Muse trả lời: ${said.slice(0, 1000)}`);
+          log(`Muse quá tải và dừng → thử lại lúc ${new Date(nextTry).toLocaleTimeString('vi-VN')}`);
+          onWait({ why: 'stopped', until: nextTry });
+        }
+        if (nextTry && Date.now() < nextTry) continue;
+        retried++;
+        log(`Muse quá tải và dừng → thử lại tại chỗ (lần ${retried})`);
+        base = noTime(clean(r.reply));
+        await this.retryHere(what, async () => !!fresh((await read()).reply), log);
+        onWait({ why: 'retry', n: retried });
+        nextTry = stable = resent = 0;
+        lastReply = '';
+        quiet = Date.now();
+        continue;
+      }
+      const still = asked && STILL.test(said) && !/muốn[^.!?]{0,40}(thử|tạo) lại/i.test(said);
+      if (asked && stable >= 3 && !still && LOST.test(said)) {
+        log(`Muse trả lời: ${said.slice(0, 1000)}`);
+        if (lost >= 2) throw new Error(`Muse không tạo ${what}: đã gửi lại 2 lần mà Muse vẫn không nhận ra yêu cầu`);
+        lost++;
+        log('Muse không còn nhớ yêu cầu này → gửi lại prompt ở chính tài khoản này');
+        if (images.length) { await this.page.setInputFiles(FILE_SEL, images); await this.waitAttached(images.length); }
+        await this.sendPrompt(text, log);
+        asked = askAt = stable = 0;
+        lastReply = '';
+        quiet = Date.now();
+        continue;
+      }
+      if (no && !still && !over) { log(`Muse trả lời: ${said.slice(0, 1000)}`); throw new Error(`Muse không tạo ${what}: ${no.text}`); }
+
+      if (askAt ? Date.now() >= askAt : Date.now() - quiet >= askMs) {
+        if (!askAt) { // trang mở lâu có thể đã đứng: tải lại xem có kết quả chưa rồi mới hỏi
+          log(`Muse im lặng ${Math.round((Date.now() - (quiet || begun)) / 60000)} phút → tải lại trang để kiểm tra`);
+          await this.refresh();
+          askAt = Date.now() + 9000;
+          continue;
+        }
+        askAt = 0;
+        asked++;
+        log(`Vẫn chưa có ${what} → nhắn hỏi Muse (lần ${asked})`);
+        await this.sendPrompt(askText(me.code, what), log);
+        onWait({ why: 'ask', n: asked });
+        seen = true;
+        stable = 0;
+        lastReply = '';
+        quiet = Date.now();
       }
     }
-    if (!marked) throw new Error('Không thấy tin nhắn vừa gửi trong khung chat');
-    if (lastReply) {
-      const r = fresh(lastReply);
-      if (r) log(`Muse trả lời: ${r.slice(0, 1000)}`);
-    }
-    if (!found) {
-      const e = new Error(`Hết thời gian chờ (${Math.round(timeoutMs / 60000)} phút) mà chưa thấy ${what}`);
-      e.timeout = true;
-      e.busy = !!readBusy(fresh(lastReply)); // hết giờ vì Muse quá tải: không phải lỗi của tài khoản
-      throw e;
-    }
+  }
 
-    if (retried) log('Thử lại tại chỗ thành công');
-
-    // Chờ blob tải xong rồi lấy dữ liệu file.
-    await page.waitForTimeout(1500);
-    const { b64, type } = await page.evaluate(async (src) => {
-      const blob = await (await fetch(src)).blob();
-      const buf = new Uint8Array(await blob.arrayBuffer());
-      let bin = '';
-      for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
-      return { b64: btoa(bin), type: blob.type };
-    }, found);
-    const buf = Buffer.from(b64, 'base64');
-    if (buf.length < 10000) throw new Error(`File ${what} tải về quá nhỏ, có thể lỗi`);
-    const ext = kind === 'image' ? ({ 'image/png': '.png', 'image/jpeg': '.jpg' }[type] || '.webp') : '.mp4';
-    fs.mkdirSync(outDir, { recursive: true });
-    const file = path.join(outDir, `${fileBase}${ext}`);
-    fs.writeFileSync(file, buf);
-    return { file, size: buf.length, mixed: kind !== 'image' && (many || readOthers(fresh(lastReply))) };
+  // Chờ khung chat đứng yên khoảng 6 giây (Muse trả lời xong), tối đa ms.
+  async quiet(ms) {
+    const end = Date.now() + ms;
+    let last = null, same = 0;
+    while (Date.now() < end && same < 2) {
+      await this.page.waitForTimeout(POLL);
+      const t = JSON.stringify(await this.scan([]));
+      same = t === last ? same + 1 : 0;
+      last = t;
+    }
   }
 }
 
