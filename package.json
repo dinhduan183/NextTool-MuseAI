@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Xử lý lỗi Muse chuẩn hơn: quá tải thì chờ hoặc tự thử lại, mất mạng hay đầy ổ thì tạm dừng hàng chờ tới khi bạn bấm Chạy tiếp. Video nghi thuộc prompt khác được gắn Cần xem lại. Tài khoản chia 4 nhóm rõ ràng, không còn nhảy; cửa sổ đăng nhập hiện tên tài khoản. Đặt lại Muse chờ sẵn sàng mới báo xong. Tự lưu cookie mới."
+  "changelog": "Thêm tab Checkpoint: tài khoản bị Meta bắt xác minh được tắt hẳn và để riêng, tool không dùng, không tự bật lại, các nút hàng loạt cũng bỏ qua. Xác minh xong thì bấm “Đã xác minh, dùng lại”. Tài khoản đang bị checkpoint tự chuyển sang tab này khi mở bản mới."
 }

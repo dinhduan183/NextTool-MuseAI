@@ -143,8 +143,22 @@ function unblock(acc, keep) {
   acc.status = acc.usage ? (acc.usage.exhausted ? 'exhausted' : 'ok') : 'new';
   acc.lastError = null;
 }
+// Meta bắt xác minh "Confirm you're human": tắt hẳn và để riêng ở tab Checkpoint, tool không đụng tới nữa.
+// Chỉ ra khỏi đây khi người dùng đăng nhập lại được (nút “Đã xác minh, dùng lại”, cửa sổ đăng nhập) hoặc dán cookie mới.
+function setCheckpoint(acc) {
+  acc.checkpoint = acc.checkpoint || Date.now();
+  acc.enabled = false;
+  delete acc.warn;
+  delete acc.resetDue;
+}
+function leaveCheckpoint(acc) {
+  if (!acc.checkpoint) return;
+  delete acc.checkpoint;
+  acc.enabled = true;
+}
 // Người dùng gạt công tắc BẬT: bỏ mọi lý do đang tắt và cho chạy lại. Mất đăng nhập thì làm như nút Kiểm tra. Trả về kết quả smartCheck.
 function turnOn(acc) {
+  if (acc.checkpoint) return null;
   acc.enabled = true;
   if (busy.has(acc.id) || acc.status === 'login') return null;
   const bad = acc.status === 'invalid', lost = !!(acc.block && acc.block.cookie), u = acc.usage;
@@ -204,6 +218,8 @@ jobs.forEach((j) => {
 accounts.forEach((a) => {
   if (a.status === 'checking') a.status = a.block ? 'limited' : a.usage ? 'ok' : 'new';
   if (a.status === 'login') { a.status = 'invalid'; a.lastError = 'Đăng nhập bị ngắt giữa chừng'; a.loginMsg = null; }
+  // Bản cũ để checkpoint chung với mất đăng nhập → chuyển sang tab Checkpoint.
+  if (a.status === 'invalid' && /Meta bắt xác minh/.test(a.lastError || '')) setCheckpoint(a);
   // Bản cũ coi Muse quá tải là lỗi tài khoản và khoá 24 tiếng → mở lại.
   if (a.block && a.block.reason === 'error' && readBusy(a.block.msg)) { unblock(a); if (a.usage && a.usage.exhausted) a.status = 'exhausted'; }
   // Bản cũ tính 7 ngày từ lúc báo lỗi → tính lại theo ngày Muse đặt lại hạn mức.
@@ -364,7 +380,7 @@ let stopping = false; // đang tắt tool
 const busy = new Set(); // accountId đang chạy job hoặc đang kiểm tra
 
 const publicAcc = (a) => ({
-  id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, status: a.status, was: a.was || null, lastError: a.lastError,
+  id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, checkpoint: a.checkpoint || null, status: a.status, was: a.was || null, lastError: a.lastError,
   resetting: resetting.get(a.id) || null, resetMsg: resetMsg.get(a.id) || null, resetErr: a.resetErr || null, resetDue: a.resetDue || null, resetAt: a.resetAt || null,
   warn: a.warn || null, strikes: a.strikes || 0, done: a.done || 0, busy: busy.has(a.id), usage: a.usage || null,
   block: a.block ? { ...a.block, until: blockUntil(a.block), week: isWeekLimit(a.block), late: !!a.block.since && Date.now() - a.block.since > RESET_LATE } : null, resetSeenAt: a.resetSeenAt || null, nextReset: Number.isFinite(nextReset(a)) ? nextReset(a) : null, resetOn: resetTime(a.usage), over: !!a.quotaSkip, weekVideos: weekVideos(a).length, lastOkAt: a.lastOkAt || null,
@@ -425,7 +441,7 @@ const resetQueue = [];
 const resetting = new Map(); // accountId -> 'wait' | 'run'. Có mặt ở đây thì không nhận mục mới.
 const resetMsg = new Map();
 function queueReset(list) {
-  const add = list.filter((a) => !resetting.has(a.id) && a.status !== 'invalid' && a.status !== 'login' && a.cookie);
+  const add = list.filter((a) => !a.checkpoint && !resetting.has(a.id) && a.status !== 'invalid' && a.status !== 'login' && a.cookie);
   add.forEach((a) => { resetting.set(a.id, 'wait'); resetQueue.push(a); });
   pumpReset();
   return add.length;
@@ -902,7 +918,7 @@ function reopen() {
   });
 }
 function usable(a) {
-  if (!a.enabled || busy.has(a.id) || resetting.has(a.id) || a.status === 'invalid' || a.status === 'login') return false;
+  if (!a.enabled || a.checkpoint || busy.has(a.id) || resetting.has(a.id) || a.status === 'invalid' || a.status === 'login') return false;
   if (a.block) return false; // tới giờ thì reopen() mở lại
   if (a.status === 'exhausted') {
     // Thử kiểm tra lại định kỳ, có thể hạn mức đã được đặt lại.
@@ -1116,7 +1132,7 @@ app.post('/api/accounts/login', async (req, res) => {
     if (acc) {
       if (name && name.trim()) acc.name = name.trim();
       if (group !== undefined) acc.group = String(group).trim();
-      acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null; clearStrikes(acc);
+      acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null; clearStrikes(acc); leaveCheckpoint(acc);
       await dropSession(acc);
       saveAcc(); checkAccount(acc); tick();
       return res.json(publicAcc(acc));
@@ -1139,7 +1155,7 @@ let loginCtl = null; // { loginState, pumpLogin } khi autologin.js đang bật
 try {
   const al = require('./autologin');
   if (al.ENABLED) {
-    loginCtl = al.install(app, { getAccounts: () => accounts, who, saveAcc, busy, tick, dropSession, checkAccount: (a) => { queueCheck([a]); tick(); }, clearStrikes, getParallel: () => settings.loginParallel });
+    loginCtl = al.install(app, { getAccounts: () => accounts, who, saveAcc, busy, tick, dropSession, checkAccount: (a) => { queueCheck([a]); tick(); }, clearStrikes, setCheckpoint, leaveCheckpoint, getParallel: () => settings.loginParallel });
     autoLoginOn = true;
   }
 } catch (e) {
@@ -1164,6 +1180,7 @@ app.patch('/api/accounts/:id', async (req, res) => {
     acc.lastError = null;
     acc.usage = null;
     clearStrikes(acc);
+    leaveCheckpoint(acc);
     await dropSession(acc);
     checkAccount(acc);
   }
@@ -1172,10 +1189,12 @@ app.patch('/api/accounts/:id', async (req, res) => {
   res.json(publicAcc(acc));
 });
 
+const CP_MSG = 'Tài khoản đang bị checkpoint. Xác minh xong thì bấm “Đã xác minh, dùng lại”';
 app.post('/api/accounts/:id/check', (req, res) => {
   const acc = accounts.find((a) => a.id === req.params.id);
   if (!acc) return res.status(404).end();
   if (busy.has(acc.id) || acc.status === 'login') return res.status(409).json({ error: 'Tài khoản đang bận' });
+  if (acc.checkpoint) return res.status(409).json({ error: CP_MSG });
   res.json(smartCheck([acc]));
 });
 
@@ -1202,6 +1221,7 @@ app.post('/api/accounts/warn-seen', (req, res) => { accounts.forEach((a) => { de
 app.post('/api/accounts/:id/unblock', (req, res) => {
   const acc = accounts.find((a) => a.id === req.params.id);
   if (!acc) return res.status(404).end();
+  if (acc.checkpoint) return res.status(409).json({ error: CP_MSG });
   unblock(acc);
   saveAcc();
   tick();
@@ -1212,7 +1232,7 @@ app.post('/api/accounts/:id/unblock', (req, res) => {
 app.post('/api/accounts/group', (req, res) => {
   const { group = '', enabled } = req.body || {};
   const g = String(group).trim();
-  const list = accounts.filter((a) => (a.group || '') === g);
+  const list = accounts.filter((a) => (a.group || '') === g && !a.checkpoint);
   list.forEach((a) => { a.enabled = !!enabled; });
   saveAcc();
   tick();
@@ -1229,14 +1249,14 @@ let checking = 0;
 function pumpCheck() {
   while (!stopping && checking < checkSlots() && checkQueue.length) {
     const a = checkQueue.shift();
-    if (!accounts.includes(a) || busy.has(a.id) || a.status === 'login') continue;
+    if (!accounts.includes(a) || a.checkpoint || busy.has(a.id) || a.status === 'login') continue;
     checking++;
     checkAccount(a).finally(() => { checking--; pumpCheck(); });
   }
 }
 setTimeout(reopen, 1500); // vừa mở tool
 function queueCheck(list) {
-  const add = list.filter((a) => !busy.has(a.id) && a.status !== 'login');
+  const add = list.filter((a) => !a.checkpoint && !busy.has(a.id) && a.status !== 'login');
   checkQueue.push(...add.filter((a) => !checkQueue.includes(a)));
   pumpCheck();
   return add.length;
@@ -1244,6 +1264,7 @@ function queueCheck(list) {
 // Nút Kiểm tra: còn đăng nhập thì đọc hạn mức; mất đăng nhập mà có lưu mật khẩu / link OTP thì tự đăng nhập rồi đọc hạn mức.
 // manual = tên các tài khoản phải tự đăng nhập bằng tay.
 function smartCheck(list) {
+  list = list.filter((a) => !a.checkpoint);
   const free = list.filter((a) => !busy.has(a.id) && a.status !== 'login');
   const lost = free.filter((a) => a.status === 'invalid'), read = free.filter((a) => a.status !== 'invalid');
   const login = lost.filter((a) => loginCtl && loginCtl.canLogin(a));
@@ -1255,7 +1276,7 @@ function smartCheck(list) {
 app.post('/api/accounts/reset-cancel', (req, res) => res.json({ count: cancelResets((req.body || {}).ids) }));
 app.post('/api/accounts/check-all', (req, res) => {
   const list = accounts.filter((a) => a.enabled);
-  res.json({ ...smartCheck(list), off: accounts.length - list.length });
+  res.json({ ...smartCheck(list), off: accounts.filter((a) => !a.enabled && !a.checkpoint).length });
 });
 
 // Thao tác với nhiều tài khoản đã chọn. Body: { ids, action: check | unblock | reset | enable | disable | group, group? }
@@ -1266,9 +1287,14 @@ app.post('/api/accounts/bulk-act', (req, res) => {
   const manual = [];
   let n = list.length;
   if (action === 'check') return res.json(smartCheck(list));
-  else if (action === 'unblock') { const b = list.filter((a) => a.block && !busy.has(a.id) && a.status !== 'login'); b.forEach((a) => unblock(a)); n = b.length; }
+  else if (action === 'verified') { // người dùng đã tự xác minh: đăng nhập lại, được thì mới ra khỏi tab Checkpoint
+    const cp = list.filter((a) => a.checkpoint && !busy.has(a.id) && a.status !== 'login'), login = cp.filter((a) => loginCtl && loginCtl.hasLogin(a));
+    if (login.length) loginCtl.startLogin(login);
+    return res.json({ count: login.length, skipped: list.length - cp.length, manual: cp.filter((a) => !login.includes(a)).map((a) => a.name) });
+  }
+  else if (action === 'unblock') { const b = list.filter((a) => a.block && !a.checkpoint && !busy.has(a.id) && a.status !== 'login'); b.forEach((a) => unblock(a)); n = b.length; }
   else if (action === 'reset') n = queueReset(list.filter((a) => !busy.has(a.id)));
-  else if (action === 'enable') list.forEach((a) => { const r = turnOn(a); if (r) manual.push(...r.manual); });
+  else if (action === 'enable') list.filter((a) => !a.checkpoint).forEach((a) => { const r = turnOn(a); if (r) manual.push(...r.manual); });
   else if (action === 'disable') list.forEach((a) => { a.enabled = false; });
   else if (action === 'group') list.forEach((a) => { a.group = String(group).trim(); });
   else return res.status(400).json({ error: 'Thao tác không hợp lệ' });

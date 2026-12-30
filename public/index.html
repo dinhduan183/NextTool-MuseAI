@@ -128,7 +128,7 @@
   .acc-menu { position:absolute; right:10px; bottom:44px; z-index:8; min-width:210px; padding:5px; background:#fff; border:1px solid var(--line2); border-radius:10px; box-shadow:0 8px 28px rgba(0,0,0,.16); display:flex; flex-direction:column; }
   .acc-menu button { border:none; background:none; text-align:left; padding:7px 10px; border-radius:7px; } .acc-menu button:hover:not(:disabled) { background:var(--gray-soft); }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
-  .dot.k-all { display:none; } .dot.k-active { background:var(--ok); } .dot.k-rest { background:#a5a49b; } .dot.k-todo { background:var(--err); } .dot.k-off { background:#d6d5cf; }
+  .dot.k-all { display:none; } .dot.k-active { background:var(--ok); } .dot.k-rest { background:#a5a49b; } .dot.k-todo { background:var(--err); } .dot.k-off { background:#d6d5cf; } .dot.k-cp { background:#d9822b; }
   .acc { border:1px solid var(--line); border-radius:10px; padding:11px 12px; margin-bottom:10px; background:#fff; }
   .acc-top { display:flex; align-items:center; gap:8px; }
   .acc-sel { width:16px; height:16px; margin:0; flex:none; cursor:pointer; accent-color:var(--acc); }
@@ -413,10 +413,11 @@
     </div>
     <div id="accs"></div>
     <div class="sel-bar" id="selBar" hidden><b id="selCount"></b><button class="sm ghost" onclick="clearSel()" title="Phím tắt: Esc">Bỏ chọn</button><span class="sp"></span>
-      <button class="sm" onclick="bulkAct('check')">↻ Kiểm tra</button>
-      <button class="sm" onclick="bulkAct('enable')">Bật</button><button class="sm" onclick="bulkAct('disable')">Tắt</button>
+      <button class="sm primary" data-cp="1" onclick="verified([...accSel])">✓ Đã xác minh, dùng lại</button>
+      <button class="sm" data-cp="0" onclick="bulkAct('check')">↻ Kiểm tra</button>
+      <button class="sm" data-cp="0" onclick="bulkAct('enable')">Bật</button><button class="sm" data-cp="0" onclick="bulkAct('disable')">Tắt</button>
       <button class="sm" onclick="bulkGroup()">Chuyển nhóm</button>
-      <button class="sm danger" onclick="resetAcc([...accSel])" title="Xoá hết chat và file trên Muse của các tài khoản đã chọn">♻ Đặt lại Muse</button>
+      <button class="sm danger" data-cp="0" onclick="resetAcc([...accSel])" title="Xoá hết chat và file trên Muse của các tài khoản đã chọn">♻ Đặt lại Muse</button>
       <button class="sm danger" onclick="delSelected()">🗑 Xoá</button></div>
   </section>
 
@@ -561,9 +562,10 @@ function toast(msg, err) {
 // on = công tắc bật; key dùng cho bộ lọc: ready | run | login | wait | check | off
 const isOn = (a) => a.enabled && !a.block && a.status !== 'invalid' && a.status !== 'exhausted';
 const canAuto = (a) => state.autoLogin && a.email && (a.hasPass || a.hasOtp);
-// Nhóm của tài khoản: active | rest | todo | off. Chỉ đổi khi có kết quả: đang kiểm tra / đăng nhập thì giữ nhóm cũ.
+// Nhóm của tài khoản: active | rest | todo | off | cp (bị checkpoint, chỉ hiện ở tab riêng). Chỉ đổi khi có kết quả: đang kiểm tra / đăng nhập thì giữ nhóm cũ.
 function accGroupOf(a) {
   const b = a.block, s = ['login', 'checking'].includes(a.status) ? a.was : a.status;
+  if (a.checkpoint) return 'cp';
   if (!a.enabled) return 'off';
   if (a.resetting && b && b.reason === 'region') return 'rest'; // tool đang tự xử lý
   if (a.resetDue && b && b.reason === 'region' && !b.cookie) return 'rest';
@@ -578,6 +580,7 @@ function accInfo(a) {
   if (a.status === 'checking') return { key: 'run', on, cls: 'run', icon: '↻', label: 'Đang kiểm tra', text: 'Đang đọc hạn mức trên Muse…' };
   if (a.running && a.wait) return { key: 'run', on, cls: 'run', icon: '⏳', label: 'Muse đang thử lại', text: `Muse quá tải và đã tự gửi lại yêu cầu (lần ${a.wait.n}). Chờ video tới ${fmtDay(a.wait.until)}.` };
   if (a.running) return { key: 'run', on, cls: 'run', icon: '⏳', label: 'Đang tạo', text: 'Muse đang tạo video/ảnh cho tài khoản này.' };
+  if (a.checkpoint) return { key: 'cp', on: false, cls: 'check', icon: '🛡', label: 'Bị checkpoint', text: `Meta bắt xác minh từ ${fmtDay(a.checkpoint)}. Tool không dùng tài khoản này nữa.${/Meta bắt xác minh/.test(a.lastError || '') ? '' : ' ' + esc(a.lastError || '')}` };
   if (!a.enabled) return { key: 'off', on: false, cls: 'off', icon: '⏻', label: 'Đã tắt', text: 'Tài khoản không nhận việc cho tới khi bạn bật lại.' };
   if (a.status === 'invalid' || (b && b.cookie)) {
     const why = a.lastError === 'Chưa đăng nhập' ? 'Tài khoản chưa đăng nhập lần nào.' : /cookie/i.test(a.lastError || '') ? 'Không vào được Muse, cookie có thể đã hết hạn.' : esc(a.lastError || 'Cookie đã hết hạn.');
@@ -635,8 +638,9 @@ const accSel = new Set();
 let accFilter = 'all', accVisible = [], lastPick = null; // accVisible: id các thẻ đang hiện, đúng thứ tự trên màn hình
 const byGroup = (k) => (a) => accGroupOf(a) === k;
 const ACC_FILTERS = {
-  all: ['Tất cả', () => true, ''], active: ['Hoạt động', byGroup('active'), 'Đang tạo hoặc sẵn sàng nhận prompt'], rest: ['Đang nghỉ', byGroup('rest'), 'Tool tự bật lại, bạn không cần làm gì'],
+  all: ['Tất cả', (a) => !a.checkpoint, ''], active: ['Hoạt động', byGroup('active'), 'Đang tạo hoặc sẵn sàng nhận prompt'], rest: ['Đang nghỉ', byGroup('rest'), 'Tool tự bật lại, bạn không cần làm gì'],
   todo: ['Cần bạn xử lý', byGroup('todo'), 'Mất đăng nhập, lỗi liên tiếp hoặc không hỗ trợ vùng'], off: ['Đã tắt', byGroup('off'), 'Bạn đã tắt, tool không tự bật lại'],
+  cp: ['Checkpoint', byGroup('cp'), 'Meta bắt xác minh. Tool không dùng và không tự bật lại'],
 };
 let accMenu = null; // id thẻ đang mở bảng ⋯
 function toggleMenu(e, id) { e.stopPropagation(); accMenu = accMenu === id ? null : id; renderAccs(); }
@@ -713,14 +717,14 @@ function forecastText(f) {
 }
 const forecastTip = () => (state.limitSeen ? `Tính tới ${state.limitSeen.pct}% vì gần đây Muse từ chối ở mức này. ` : '') + 'Ước tính: ' + Object.entries(state.costs || {}).map(([k, c]) => `1 ${k.startsWith('image') ? 'ảnh' : `video ${k.split(':')[1]} giây`} tốn khoảng ${c.pct.toFixed(1)}% hạn mức tuần (${c.n ? `đo từ ${c.n} lượt gần đây` : 'số liệu ban đầu'})`).join('; ');
 function accSummary() {
-  const next = nextReset(), run = state.accounts.filter((a) => a.running).length, [act, rest, todo, off] = ['active', 'rest', 'todo', 'off'].map(inGroup);
-  return [act && `${act} hoạt động${run ? ` (${run} đang tạo)` : ''}`, rest && `${rest} đang nghỉ${next ? `, sớm nhất ${fmtDay(next)}` : ''}`, todo && `${todo} cần bạn xử lý`, off && `${off} đã tắt`].filter(Boolean).join(' · ');
+  const next = nextReset(), run = state.accounts.filter((a) => a.running).length, [act, rest, todo, off, cp] = ['active', 'rest', 'todo', 'off', 'cp'].map(inGroup);
+  return [act && `${act} hoạt động${run ? ` (${run} đang tạo)` : ''}`, rest && `${rest} đang nghỉ${next ? `, sớm nhất ${fmtDay(next)}` : ''}`, todo && `${todo} cần bạn xử lý`, off && `${off} đã tắt`, cp && `${cp} bị checkpoint`].filter(Boolean).join(' · ');
 }
 // Không còn tài khoản nào chạy được: nói rõ vì sao và khi nào chạy tiếp.
 function noAccWhy() {
   const on = state.accounts.filter((a) => a.enabled), c = (k) => on.filter((a) => accInfo(a).key === k).length;
   if (!state.accounts.length) return 'Chưa có tài khoản nào';
-  if (!on.length) return 'Bạn đã tắt tất cả tài khoản';
+  if (!on.length) return state.accounts.some((a) => a.checkpoint) ? 'Tài khoản đều đã tắt hoặc bị checkpoint' : 'Bạn đã tắt tất cả tài khoản';
   if (on.some((a) => a.status === 'login')) return 'Đang đăng nhập tài khoản, xong sẽ chạy tiếp';
   const next = nextReset(), soon = on.some((a) => a.block && (a.block.since || a.block.retry));
   const at = !next ? 'tool tự kiểm tra lại' : soon ? `kiểm tra lại lúc ${fmtDay(next)}` : `chạy tiếp vào ${fmtDay(next)}`;
@@ -736,6 +740,14 @@ async function bulkAct(action, extra = {}) {
     const why = action === 'reset' ? 'đang bận hoặc chưa đăng nhập' : 'đang bận';
     toast(`${ACT_TEXT[action]} ${r.count} tài khoản` + (r.skipped ? ` · bỏ qua ${r.skipped} (${why})` : '') + (r.manual && r.manual.length ? ' · ' + manualText(r.manual) : ''), !r.count);
     refresh();
+  } catch (e) { toast(e.message, true); }
+}
+async function verified(ids) {
+  try {
+    const r = await api('/api/accounts/bulk-act', { json: { ids, action: 'verified' } });
+    if (ids.length === 1 && r.manual.length) return loginAcc(ids[0]);
+    toast([r.count && `Đang đăng nhập lại ${r.count} tài khoản`, manualText(r.manual), r.skipped && `bỏ qua ${r.skipped} đang bận`].filter(Boolean).join(' · '), !r.count);
+    refresh(true);
   } catch (e) { toast(e.message, true); }
 }
 async function resetAcc(ids) {
@@ -769,14 +781,14 @@ function renderLogin() {
   const end = L.done + L.failed.length + L.stopped, n = state.settings.loginParallel || 3;
   const title = !L.active ? 'Đăng nhập xong' : L.paused ? (L.running ? `Sắp tạm dừng — chờ ${L.running} cửa sổ làm xong` : 'Đã tạm dừng đăng nhập') : 'Đang đăng nhập';
   const names = new Map(state.accounts.map((a) => [a.id, a.name]));
-  const fails = L.failed.filter((f) => names.has(f.id));
+  const known = L.failed.filter((f) => names.has(f.id)), fails = known.filter((f) => !f.checkpoint), cps = known.length - fails.length;
   el.innerHTML = `<div class="login-row"><b>🔑 ${title}</b><span class="chip">${end}/${L.total}</span><span class="chip ok">✓ ${L.done} xong</span>
-      ${L.failed.length ? `<span class="chip err">✗ ${L.failed.length} lỗi</span>` : ''}${L.stopped ? `<span class="chip">${L.stopped} đã dừng</span>` : ''}${L.active ? `<span class="chip run">${L.running} đang mở · ${L.waiting} chờ</span>` : ''}
+      ${L.failed.length ? `<span class="chip err">✗ ${L.failed.length} lỗi</span>` : ''}${cps ? `<button class="sm" onclick="setAccFilter('cp')">🛡 ${cps} bị checkpoint, đã chuyển sang tab Checkpoint</button>` : ''}${L.stopped ? `<span class="chip">${L.stopped} đã dừng</span>` : ''}${L.active ? `<span class="chip run">${L.running} đang mở · ${L.waiting} chờ</span>` : ''}
       <span class="sp"></span>
       ${L.active ? `<span class="step" title="Số cửa sổ đăng nhập mở cùng lúc">Cửa sổ <button class="sm" aria-label="Giảm số cửa sổ" ${n <= 1 ? 'disabled' : ''} onclick="setParallel(${n - 1})">−</button><b>${n}</b><button class="sm" aria-label="Tăng số cửa sổ" ${n >= 5 ? 'disabled' : ''} onclick="setParallel(${n + 1})">+</button></span>
       ${L.paused ? `<button class="sm primary" onclick="loginCtl('resume')">▶ Tiếp tục</button>` : `<button class="sm" onclick="loginCtl('pause')" title="Không mở thêm tài khoản mới; cửa sổ đang mở làm cho xong">⏸ Tạm dừng</button>`}
       <button class="sm danger" onclick="stopLogin()">⏹ Dừng hẳn</button>`
-      : `${fails.length ? `<button class="sm primary" onclick="loginAll(state.login.failed.map((f) => f.id))">↻ Thử lại ${fails.length} tài khoản lỗi</button>` : ''}<button class="sm ghost" onclick="loginCtl('dismiss')">Đóng</button>`}</div>
+      : `${fails.length ? `<button class="sm primary" onclick="loginAll(state.login.failed.filter((f) => !f.checkpoint).map((f) => f.id))">↻ Thử lại ${fails.length} tài khoản lỗi</button>` : ''}<button class="sm ghost" onclick="loginCtl('dismiss')">Đóng</button>`}</div>
     <div class="bar"><i style="width:${Math.round((end / Math.max(1, L.total)) * 100)}%"></i></div>
     ${fails.length ? `<ul class="login-fails">${fails.map((f) => `<li><b>${esc(names.get(f.id))}</b>: ${esc(f.error)}</li>`).join('')}</ul>` : ''}`;
 }
@@ -819,6 +831,7 @@ function renderAccs() {
   accVisible = groups.flatMap((g) => seen.filter((a) => (a.group || '') === g).map((a) => a.id));
   for (const id of [...accSel]) if (!accVisible.includes(id)) accSel.delete(id);
   $('selBar').hidden = !accSel.size;
+  $('selBar').querySelectorAll('[data-cp]').forEach((b) => { b.hidden = (b.dataset.cp === '1') !== (accFilter === 'cp'); });
   $('selCount').textContent = `Đã chọn ${accSel.size}`;
   $('accAllBtn').disabled = !accVisible.length;
   $('accAllBtn').textContent = accVisible.length && accSel.size === accVisible.length ? 'Bỏ chọn tất cả' : `Chọn tất cả ${accVisible.length}`;
@@ -831,10 +844,10 @@ function renderAccs() {
     const [gc, gb] = g ? GRP_COLORS[gi % GRP_COLORS.length] : ['#8a8f98', '#f4f5f7'];
     const head = `<div class="grp">
       <input type="checkbox" class="acc-sel" aria-label="Chọn cả nhóm" title="Chọn cả nhóm" ${picked === list.length ? 'checked' : ''} ${picked && picked < list.length ? 'data-part' : ''} onchange="pickGroup(${esc(JSON.stringify(g))},this.checked)">
-      <label class="switch" title="${en ? 'Bấm để tắt cả nhóm' : 'Bấm để bật cả nhóm. Tài khoản đang chờ reset hạn mức hoặc cần đăng nhập vẫn tắt'}"><input type="checkbox" ${en ? 'checked' : ''} onchange="api('/api/accounts/group',{json:{group:${esc(JSON.stringify(g))},enabled:this.checked}}).then(refresh)"><span></span></label>
+      ${accFilter === 'cp' ? '' : `<label class="switch" title="${en ? 'Bấm để tắt cả nhóm' : 'Bấm để bật cả nhóm. Tài khoản đang chờ reset hạn mức hoặc cần đăng nhập vẫn tắt'}"><input type="checkbox" ${en ? 'checked' : ''} onchange="api('/api/accounts/group',{json:{group:${esc(JSON.stringify(g))},enabled:this.checked}}).then(refresh)"><span></span></label>`}
       <span class="grp-fold" title="Bấm để thu gọn / mở rộng" onclick="toggleFold(${esc(JSON.stringify(g))})"><span class="grp-name">${g ? esc(g) : 'Chưa xếp nhóm'}</span>
-      <span class="grp-cnt">${on}/${list.length} đang bật</span></span></div>`;
-    return `<div class="grp-box ${en ? '' : 'off'} ${folded.has(g) ? 'fold' : ''}" style="--gc:${gc};--gb:${gb}">${head}<div class="grp-cards">${list.map((a) => accCard(a, no.get(a.id))).join('')}</div></div>`;
+      <span class="grp-cnt">${accFilter === 'cp' ? `${list.length} tài khoản` : `${on}/${list.length} đang bật`}</span></span></div>`;
+    return `<div class="grp-box ${en || accFilter === 'cp' ? '' : 'off'} ${folded.has(g) ? 'fold' : ''}" style="--gc:${gc};--gb:${gb}">${head}<div class="grp-cards">${list.map((a) => accCard(a, no.get(a.id))).join('')}</div></div>`;
   }).join('');
   el.querySelectorAll('[data-part]').forEach((x) => { x.indeterminate = true; });
 }
@@ -857,12 +870,13 @@ function accCard(a, n) {
   }
   const main = a.resetting === 'wait' ? `<button class="sm" onclick="cancelResets(['${a.id}'])">✕ Bỏ qua</button>`
     : a.status === 'login' && state.autoLogin ? `<button class="sm" onclick="loginCtl('skip','${a.id}')">✕ Bỏ qua</button>`
+    : i.key === 'cp' ? `<button class="sm primary" onclick="verified(['${a.id}'])" title="Bạn đã tự xác minh với Meta: tool đăng nhập lại, được thì đưa tài khoản về sử dụng">✓ Đã xác minh, dùng lại</button>`
     : i.cls === 'login' ? `<button class="sm primary" ${a.busy ? 'disabled' : ''} onclick="checkAcc('${a.id}')" title="${canAuto(a) ? 'Tự đăng nhập bằng mật khẩu / link OTP đã lưu, rồi cập nhật hạn mức' : 'Mở cửa sổ muse.ai để bạn đăng nhập, rồi cập nhật hạn mức'}">↻ Kiểm tra</button>`
     : i.key === 'check' || a.wait ? `<button class="sm" onclick="openMuse('${a.id}')">🌐 Mở xem</button>` : '';
   const tip = i.on ? 'Đang bật, bấm để tắt' : i.key === 'wait' ? 'Đang tự tắt, bấm để bật ngay' : i.key === 'login' ? 'Bấm để đăng nhập lại và bật' : 'Đang tắt, bấm để bật';
   const it = (txt, fn, off) => `<button ${off ? 'disabled' : ''} onclick="accMenu=null;${fn}">${txt}</button>`;
   const menu = accMenu === a.id ? `<div class="acc-menu">
-      ${i.cls === 'login' ? '' : it('↻ Kiểm tra', `checkAcc('${a.id}')`, a.busy || a.status === 'login')}
+      ${a.checkpoint ? it('🔑 Tự đăng nhập bằng cửa sổ', `loginAcc('${a.id}')`, a.busy || a.status === 'login') : i.cls === 'login' ? '' : it('↻ Kiểm tra', `checkAcc('${a.id}')`, a.busy || a.status === 'login')}
       ${it('🌐 Mở muse.ai', `openMuse('${a.id}')`)}
       ${it('♻ Đặt lại Muse', `resetAcc(['${a.id}'])`, a.busy || a.resetting || a.status === 'invalid' || a.status === 'login')}
       ${it('✏️ Sửa', `openAcc('${a.id}')`)}
@@ -871,7 +885,7 @@ function accCard(a, n) {
   const note = a.resetErr && i.key !== 'login' ? `<div class="acc-err">⚠ Đặt lại Muse lỗi: ${esc(a.resetErr)}</div>` : '';
   return `<div class="acc ${i.on ? 'is-on' : 'is-off'} ${accSel.has(a.id) ? 'picked' : ''}" onclick="cardClick(event,'${a.id}')" onmousedown="if(event.shiftKey)event.preventDefault()">
     <div class="acc-top"><input type="checkbox" class="acc-sel" aria-label="Chọn ${esc(a.name)}" ${accSel.has(a.id) ? 'checked' : ''} onclick="event.stopPropagation();pickAcc('${a.id}',this.checked,event.shiftKey)"><span class="acc-no" title="Số thứ tự">${n}</span><span class="acc-name" title="${esc(a.name)}">${esc(a.name)}</span>
-      ${rest ? '<span class="rest">Đã tắt</span>' : ''}<label class="switch" title="${tip}"><input type="checkbox" aria-label="Bật tài khoản" ${i.on ? 'checked' : ''} ${a.status === 'login' || a.resetting ? 'disabled' : ''} onchange="setOn('${a.id}',this.checked)"><span></span></label></div>
+      ${rest ? '<span class="rest">Đã tắt</span>' : ''}${a.checkpoint ? '' : `<label class="switch" title="${tip}"><input type="checkbox" aria-label="Bật tài khoản" ${i.on ? 'checked' : ''} ${a.status === 'login' || a.resetting ? 'disabled' : ''} onchange="setOn('${a.id}',this.checked)"><span></span></label>`}</div>
     ${rest ? '' : `<div class="acc-st k-${i.cls}"><span>${i.icon}</span>${i.label}</div>
     <div class="acc-txt" title="${esc((a.block && a.block.msg) || a.lastError || '')}">${i.text}</div>`}${note}
     ${quota}
@@ -900,7 +914,7 @@ async function saveBulk(login) {
 async function loginAll(ids) {
   try {
     const r = await api('/api/accounts/login-all', { json: { ids } });
-    toast(`Đang đăng nhập ${r.count} tài khoản` + (r.skipped ? ` · bỏ qua ${r.skipped} (thiếu email, mật khẩu / link OTP hoặc đang bận)` : ''));
+    toast(`Đang đăng nhập ${r.count} tài khoản` + (r.skipped ? ` · bỏ qua ${r.skipped} (thiếu email, mật khẩu / link OTP, bị checkpoint hoặc đang bận)` : ''));
     refresh();
   } catch (e) { toast(e.message, true); }
 }
@@ -1731,9 +1745,9 @@ function go(page) {
 }
 window.addEventListener('hashchange', () => go(location.hash.slice(1)));
 function renderBadges() {
-  const ready = state.accounts.filter(isOn).length;
+  const ready = state.accounts.filter(isOn).length, total = state.accounts.filter((a) => !a.checkpoint).length;
   const nb = $('nb-accounts');
-  nb.textContent = state.accounts.length ? `${ready}/${state.accounts.length}` : '';
+  nb.textContent = total ? `${ready}/${total}` : '';
   nb.className = 'badge';
   // Số đỏ: tài khoản bị lỗi cần kiểm tra (cookie lỗi).
   const nErr = inGroup('todo');

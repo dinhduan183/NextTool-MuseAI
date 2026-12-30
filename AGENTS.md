@@ -1,6 +1,6 @@
 # ToolMuse (NextTool - Muse AI): tài liệu cho agent và chuyên gia
 
-Cập nhật 30/12/2026, v2.2.0. Cách cài và cách dùng: xem `README.md`.
+Cập nhật 30/12/2026, v2.3.0. Cách cài và cách dùng: xem `README.md`.
 
 ## 1. Mục đích
 
@@ -75,7 +75,9 @@ Với dòng 8 và 9, prompt đã lỗi ở 3 tài khoản đang chạy tốt th�
 
 **Tự lưu cookie** (`keepCookies` trong `muse.js`). Muse có lúc đổi cookie đăng nhập trong khi dùng. Khi mở trang, xong prompt và đóng trang, tool lưu lại cookie nếu cookie `hatch_*` đã đổi hoặc được gia hạn. Không lưu khi trang không ở ô chat, hoặc khi cookie của tài khoản vừa được thay từ nơi khác.
 
-**Nhóm tài khoản trên giao diện** (`accGroupOf`): Hoạt động, Đang nghỉ, Cần bạn xử lý, Đã tắt. Kiểm tra hay đăng nhập không làm đổi nhóm, chỉ kết quả mới đổi. Thẻ luôn xếp theo số thứ tự.
+**Nhóm tài khoản trên giao diện** (`accGroupOf`): Hoạt động, Đang nghỉ, Cần bạn xử lý, Đã tắt, Checkpoint. Kiểm tra hay đăng nhập không làm đổi nhóm, chỉ kết quả mới đổi. Thẻ luôn xếp theo số thứ tự.
+
+**Checkpoint** (`acc.checkpoint`; `setCheckpoint`, `leaveCheckpoint` trong `server.js`). Khi tự đăng nhập mà Meta bắt xác minh "Confirm you're human", tài khoản bị tắt hẳn và chỉ hiện ở tab Checkpoint. Kiểm tra, đăng nhập và bật hàng loạt đều bỏ qua. Chỉ ra khỏi tab khi người dùng bấm "Đã xác minh, dùng lại" và đăng nhập được, tự đăng nhập bằng cửa sổ, hoặc dán cookie mới. Tool không tự vượt checkpoint.
 
 **Cửa sổ đăng nhập và Mở muse.ai** có dải tên tài khoản (`labelWindow` trong `muse.js`).
 

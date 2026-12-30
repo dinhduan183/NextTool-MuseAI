@@ -204,7 +204,7 @@ async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 
         await page.waitForTimeout(3000);
         continue;
       }
-      if (await isCheckpoint(page)) throw new Error('Meta bắt xác minh tài khoản (checkpoint “Confirm you\'re human”) — tài khoản cần được xác minh thủ công');
+      if (await isCheckpoint(page)) throw Object.assign(new Error('Meta bắt xác minh tài khoản (checkpoint “Confirm you\'re human”) — tài khoản cần được xác minh thủ công'), { checkpoint: true });
       await page.waitForTimeout(1500);
     }
     throw new Error('Hết thời gian chờ đăng nhập (có thể Muse hỏi thêm bước khác — xem cửa sổ)');
@@ -283,7 +283,7 @@ function install(app, deps) {
       acc.status = 'login'; acc.lastError = null; acc.loginMsg = 'Đang mở trình duyệt…';
       autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; }, slot, slots: Math.max(getParallel(), slot + 1), ctl, who: deps.who(acc) })
         .then(async (cookie) => {
-          acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null; clearStrikes(acc);
+          acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null; clearStrikes(acc); deps.leaveCheckpoint(acc);
           await dropSession(acc);
           done++;
           return true;
@@ -291,7 +291,8 @@ function install(app, deps) {
         .catch((e) => {
           if (ctl.cancelled) { restore(acc, prev); stopped++; return false; }
           acc.status = 'invalid'; acc.lastError = 'Đăng nhập lỗi: ' + e.message;
-          failed.push({ id: acc.id, error: e.message });
+          if (e.checkpoint) deps.setCheckpoint(acc);
+          failed.push({ id: acc.id, error: e.message, checkpoint: !!e.checkpoint });
           return false;
         })
         .then((ok) => {
@@ -321,7 +322,9 @@ function install(app, deps) {
     }
   }
 
-  const canLogin = (a) => a.email && (a.password || a.otpUrl) && !busy.has(a.id) && a.status !== 'login';
+  // canLogin: tool được tự đăng nhập. Tài khoản ở tab Checkpoint thì chỉ khi người dùng bấm “Đã xác minh, dùng lại” (hasLogin).
+  const canLogin = (a) => !a.checkpoint && hasLogin(a);
+  const hasLogin = (a) => a.email && (a.password || a.otpUrl) && !busy.has(a.id) && a.status !== 'login';
   // Xếp các tài khoản (đã lọc bằng canLogin) vào đợt đăng nhập. Đăng nhập xong tool tự đọc hạn mức.
   function startLogin(list) {
     if (!list.length) return;
@@ -362,7 +365,7 @@ function install(app, deps) {
   });
 
   const loginState = () => (total > 0 ? { active: !idle(), paused, total, done, stopped, failed, running: running.size, waiting: waiting.length } : null);
-  return { loginState, pumpLogin, startLogin, canLogin };
+  return { loginState, pumpLogin, startLogin, canLogin, hasLogin };
 }
 
 module.exports = { ENABLED, install, autoLogin, readOtp, parseAccLine, closePopups };
