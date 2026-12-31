@@ -234,7 +234,7 @@ const backupNow = () => { try { if (accounts.length) backupDaily(ACC_FILE, BACKU
 if (!loadedAcc.note) backupNow(); // file vừa hỏng thì chờ ghi lại bản lành rồi mới sao lưu
 setInterval(backupNow, 60 * 60 * 1000);
 let jobs = load(JOB_FILE, []);
-let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0, paused: false, maxThreads: 0, loginParallel: 3, usageLimit: 60, usageAuto: false, busyRestMin: 10, busyRetry: 1, proxyMax: 5 }, load(SET_FILE, {}));
+let settings = Object.assign({ headless: true, timeoutMin: 10, wrapPrompt: true, notify: true, autoPrune: true, warnOutputGB: 0, paused: false, maxThreads: 0, checkParallel: 5, loginParallel: 3, usageLimit: 60, usageAuto: false, busyRestMin: 10, busyRetry: 1, proxyMax: 5 }, load(SET_FILE, {}));
 const HIST_FILE = path.join(DATA, 'history.json');
 let history = Object.assign({ video: [], image: [] }, load(HIST_FILE, {}));
 // Job đang chạy dở khi tắt tool → đưa về hàng chờ.
@@ -436,7 +436,7 @@ let stopping = false; // đang tắt tool
 const busy = new Set(); // accountId đang chạy job hoặc đang kiểm tra
 
 const publicAcc = (a) => ({
-  id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, checkpoint: a.checkpoint || null, museDisconnected: !!a.museDisconnected, status: a.status, was: a.was || null, lastError: a.lastError,
+  id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, lastCheck: a.lastCheck || null, checkpoint: a.checkpoint || null, museDisconnected: !!a.museDisconnected, status: a.status, was: a.was || null, lastError: a.lastError,
   resetting: resetting.get(a.id) || null, resetMsg: resetMsg.get(a.id) || null, resetErr: a.resetErr || null, resetCancelled: Date.now() - (resetCancelled.get(a.id) || 0) < 60000, resetDue: a.resetDue || null, resetAt: a.resetAt || null,
   warn: a.warn || null, strikes: a.strikes || 0, done: a.done || 0, busy: busy.has(a.id), usage: a.usage || null,
   block: a.block ? { ...a.block, until: blockUntil(a.block), week: isWeekLimit(a.block), late: !!a.block.since && Date.now() - a.block.since > RESET_LATE } : null, resetSeenAt: a.resetSeenAt || null, nextReset: Number.isFinite(nextReset(a)) ? nextReset(a) : null, resetOn: resetTime(a.usage), over: !!a.quotaSkip, weekVideos: weekVideos(a).length, lastOkAt: a.lastOkAt || null,
@@ -470,10 +470,10 @@ async function dropSession(acc) {
 
 // Đọc hạn mức của tài khoản. Không tự đổi trạng thái busy (người gọi lo).
 // soft: không vào được Muse thì chưa kết luận cookie lỗi (để luật 3 prompt liên tiếp quyết định).
-async function readUsage(acc, soft) {
+async function readUsage(acc, soft, options) {
   const s = getSession(acc);
   try {
-    acc.usage = await s.readUsage();
+    acc.usage = await s.readUsage(options);
     if (acc.warn && acc.warn.login) delete acc.warn; // vào lại được Muse
     if (acc.proxy) pool.mark(acc.proxy, true);
     if (acc.block && acc.block.reason === 'proxy') unblockKeepLate(acc); // proxy chạy lại
@@ -717,6 +717,7 @@ const askLogin = new Set(); // id tài khoản cần tự đăng nhập lại n�
 async function checkAccount(acc, auto) {
   if (busy.has(acc.id)) return;
   busy.add(acc.id);
+  const started = Date.now();
   const prev = acc.status;
   acc.was = prev;
   acc.status = 'checking';
@@ -724,18 +725,25 @@ async function checkAccount(acc, auto) {
   const seenGeo = geoOf(acc);
   if (asked || !seenGeo || !seenGeo.cc || Date.now() - seenGeo.at > GEO_TTL) findGeo(acc);
   try {
-    await readUsage(acc, auto);
+    await readUsage(acc, auto, { checkOnly: true });
+    acc.lastCheck = { at: Date.now(), ms: Date.now() - started, result: 'ok' };
     if (asked && acc.block && acc.block.cookie) { // vào được Muse nên không còn là lỗi đăng nhập
       unblock(acc);
       applyQuota(acc);
       if (acc.block) acc.status = 'limited';
     }
   } catch (e) {
-    if (e.code === 'MUSE_DISCONNECTED') return;
+    const disconnected = e.code === 'MUSE_DISCONNECTED';
+    const reason = disconnected ? 'Muse đã ngắt kết nối' : acc.status === 'invalid' ? 'Cần đăng nhập'
+      : /chưa thấy ô chat/.test(e.message) ? 'Chưa thấy ô chat'
+      : /Timeout|timeout/.test(e.message) ? 'Quá thời gian chờ' : 'Không đọc được hạn mức';
+    acc.lastCheck = { at: Date.now(), ms: Date.now() - started, result: 'failed', reason };
+    if (disconnected) return;
     if (acc.status === 'checking') acc.status = prev === 'checking' ? 'new' : prev;
     if (acc.proxy && acc.status !== 'invalid' && !/cookie/i.test(e.message) && (await netFault(acc, e)) === 'proxy') {
       if (acc.block && acc.block.reason === 'proxy') acc.block.until = Date.now() + PROXY_REST;
       restProxy(acc, e);
+      acc.lastCheck.reason = 'Lỗi proxy';
       acc.lastError = e.proxy ? e.message : proxyMsg(acc.proxy);
     }
   }
@@ -1262,6 +1270,7 @@ app.get('/api/state', (req, res) => {
   const lim = (v) => Math.max(1, Math.min(5000, parseInt(v) || 60));
   const flt = (v) => (v in FILTERS ? v : 'all');
   res.json({
+    checks: { total: checkTotal, running: checking, waiting: checkQueue.length, skipped: checkSkipped },
     accounts: accounts.map(publicAcc), proxies: pool.view(), projects: projects.map((p) => ({ ...p, counts: pc.get(p.id) })), project: pid,
     stats, settings, costs: costTable(), limitSeen: limitSeen(), limitStats: limitStats(), dataNote: loadedAcc.note, hold: holdMsg(), history, platform: process.platform, update, disk: diskInfo(), autoLogin: autoLoginOn, login: loginCtl ? loginCtl.loginState() : null, windows: listWindows(),
     view: { video: buildView(pid, 'video', flt(q.vf), lim(q.vn), qpos), image: buildView(pid, 'image', flt(q.if), lim(q.in), qpos) },
@@ -1504,17 +1513,16 @@ app.post('/api/accounts/group', (req, res) => {
   res.json({ ok: true, count: list.length });
 });
 
-const CHECK_PARALLEL = 5; // lúc rảnh
 const CHECK_PARALLEL_BUSY = 2; // đang tạo video/ảnh: nhường máy cho việc chính
 // Số trang kiểm tra được mở lúc này, trừ phần đang dùng để đặt lại Muse. Luôn còn ít nhất 1 để tài khoản chờ reset vẫn được mở lại.
-const checkSlots = () => Math.max(1, (working.size ? CHECK_PARALLEL_BUSY : CHECK_PARALLEL) - [...resetting.values()].filter((v) => v === 'run').length);
+const checkSlots = () => Math.max(1, Math.min(settings.checkParallel, working.size ? CHECK_PARALLEL_BUSY : Infinity) - [...resetting.values()].filter((v) => v === 'run').length);
 // Kiểm tra nhiều tài khoản: xếp hàng, mỗi lúc chỉ mở vài trang chứ không mở tất cả.
 const checkQueue = [];
-let checking = 0;
+let checking = 0, checkTotal = 0, checkSkipped = 0;
 function pumpCheck() {
   while (!stopping && checking < checkSlots() && checkQueue.length) {
     const a = checkQueue.shift();
-    if (!accounts.includes(a) || a.checkpoint || busy.has(a.id) || a.status === 'login') continue;
+    if (!accounts.includes(a) || a.checkpoint || busy.has(a.id) || a.status === 'login') { checkSkipped++; askLogin.delete(a.id); continue; }
     checking++;
     checkAccount(a).finally(() => { checking--; pumpCheck(); });
   }
@@ -1522,9 +1530,12 @@ function pumpCheck() {
 setTimeout(reopen, 1500); // vừa mở tool
 function queueCheck(list) {
   const add = list.filter((a) => !a.checkpoint && !busy.has(a.id) && a.status !== 'login');
-  checkQueue.push(...add.filter((a) => !checkQueue.includes(a)));
+  const fresh = add.filter((a) => !checkQueue.includes(a));
+  if (!checking && !checkQueue.length) { checkTotal = 0; checkSkipped = 0; }
+  checkTotal += fresh.length;
+  checkQueue.push(...fresh);
   pumpCheck();
-  return add.length;
+  return fresh.length;
 }
 // Nút Kiểm tra: còn đăng nhập thì đọc hạn mức; mất đăng nhập mà có lưu mật khẩu / link OTP thì tự đăng nhập rồi đọc hạn mức.
 // manual = tên các tài khoản phải tự đăng nhập bằng tay.
@@ -1534,9 +1545,9 @@ function smartCheck(list) {
   const lost = free.filter((a) => a.status === 'invalid'), read = free.filter((a) => a.status !== 'invalid');
   const login = lost.filter((a) => loginCtl && loginCtl.canLogin(a));
   read.forEach((a) => askLogin.add(a.id));
-  queueCheck(read);
+  const count = queueCheck(read);
   if (login.length) loginCtl.startLogin(login);
-  return { count: read.length, login: login.length, manual: lost.filter((a) => !login.includes(a)).map((a) => a.name), skipped: list.length - free.length };
+  return { count, login: login.length, manual: lost.filter((a) => !login.includes(a)).map((a) => a.name), skipped: list.length - free.length + read.length - count };
 }
 app.post('/api/accounts/reset-cancel', (req, res) => res.json({ count: cancelResets((req.body || {}).ids) }));
 app.post('/api/accounts/check-all', (req, res) => {
@@ -1782,7 +1793,7 @@ app.delete('/api/projects/:id', (req, res) => {
 });
 
 app.post('/api/settings', async (req, res) => {
-  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB, paused, maxThreads, loginParallel, usageLimit, usageAuto, keepLimit, busyRestMin, busyRetry, proxyMax } = req.body || {};
+  const { headless, timeoutMin, wrapPrompt, notify, autoPrune, warnOutputGB, paused, maxThreads, checkParallel, loginParallel, usageLimit, usageAuto, keepLimit, busyRestMin, busyRetry, proxyMax } = req.body || {};
   if (proxyMax !== undefined) settings.proxyMax = Math.max(1, Math.min(1000, Math.round(+proxyMax) || 5));
   if (busyRetry !== undefined) settings.busyRetry = Math.max(0, Math.min(5, Math.round(+busyRetry) || 0));
   if (busyRestMin !== undefined) settings.busyRestMin = Math.max(1, Math.min(240, Math.round(+busyRestMin) || 10));
@@ -1794,6 +1805,10 @@ app.post('/api/settings', async (req, res) => {
   if (autoPrune !== undefined) { settings.autoPrune = !!autoPrune; pruneOld(); }
   if (warnOutputGB !== undefined) settings.warnOutputGB = Math.max(0, Math.min(100000, Math.round(+warnOutputGB) || 0));
   if (maxThreads !== undefined) { settings.maxThreads = Math.max(0, Math.min(100, Math.round(+maxThreads) || 0)); setImmediate(tick); }
+  if (checkParallel !== undefined) {
+    settings.checkParallel = Math.max(1, Math.min(10, Math.round(+checkParallel) || 5));
+    setImmediate(pumpCheck);
+  }
   if (loginParallel !== undefined) { settings.loginParallel = Math.max(1, Math.min(5, Math.round(+loginParallel) || 3)); if (loginCtl) setImmediate(loginCtl.pumpLogin); }
   if (keepLimit) settings.limitAskAt = Date.now(); // người dùng chọn giữ mức cũ: có thêm 3 tài khoản bị từ chối nữa mới hỏi lại
   if (usageLimit !== undefined || usageAuto !== undefined) {

@@ -183,7 +183,7 @@ class MuseSession {
   }
 
   // Trang chậm thì tự mở lại 1 lần. Mất đăng nhập (hiện màn hình đăng nhập) thì báo ngay.
-  async open() {
+  async open(checkOnly = false) {
     if (this.page && !this.page.isClosed()) return checkDisconnected(this.page);
     for (let attempt = 1; ; attempt++) {
       const show = !this.gone && this.opts.show;
@@ -202,7 +202,13 @@ class MuseSession {
         }
         await gotoVia(page, MUSE_URL, this.account.proxy);
         if (show && this.step) await this.say(this.step);
-        await this.settle(page);
+        // Kiểm tra chỉ đọc cài đặt. Gửi prompt vẫn phải đợi Muse kết nối.
+        if (checkOnly) {
+          await this.waitChat(page, attempt === 1 ? 15000 : CHAT_WAIT);
+          // Ô chat có thể chỉ hiện thoáng qua trước màn hình ngắt kết nối.
+          await page.getByText(/^(Đã kết nối|Connected)$/).first().waitFor({ state: 'visible', timeout: 2000 }).catch(() => {});
+          await checkDisconnected(page);
+        } else await this.settle(page);
         return;
       } catch (e) {
         const mine = this.context === ctx; // khác = nơi khác đã đóng phiên này (dừng, bỏ qua, tắt tool) → không mở lại
@@ -250,9 +256,9 @@ class MuseSession {
     } catch {}
   }
 
-  async waitChat(page) {
+  async waitChat(page, timeout = CHAT_WAIT) {
     const chat = page.locator(INPUT_SEL).first(), login = page.getByText(LOGIN_TEXT).first();
-    const end = Date.now() + CHAT_WAIT;
+    const end = Date.now() + timeout;
     let seen = 0; // màn hình đăng nhập phải đứng yên vài giây, không phải chỉ thoáng qua lúc tải
     while (Date.now() < end) {
       if (await chat.isVisible()) return;
@@ -327,18 +333,25 @@ class MuseSession {
   }
 
   // Đọc "Mức sử dụng" trong Cài đặt của Muse (số liệu này đi qua kênh mã hoá nên phải đọc từ giao diện).
-  async readUsage() {
-    await this.open();
+  async readUsage({ checkOnly = false } = {}) {
+    await this.open(checkOnly);
     const page = this.page;
     await page.keyboard.press('Escape').catch(() => {});
     const raw = await page.evaluate(async () => {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-      const btn = document.querySelector('button[aria-haspopup="menu"][aria-label="Cài đặt"], button[aria-haspopup="menu"][aria-label="Settings"]');
+      const until = async (find, ms) => {
+        const end = Date.now() + ms;
+        do {
+          const hit = find();
+          if (hit) return hit;
+          await sleep(100);
+        } while (Date.now() < end);
+      };
+      const btn = await until(() => document.querySelector('button[aria-haspopup="menu"][aria-label="Cài đặt"]:enabled, button[aria-haspopup="menu"][aria-label="Settings"]:enabled'), 5000);
       if (!btn) return { err: 'Không thấy nút Cài đặt' };
       btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }));
       btn.click();
-      await sleep(800);
-      const item = [...document.querySelectorAll('[role=menuitem]')].find((m) => /Cài đặt|Settings/.test(m.innerText));
+      const item = await until(() => [...document.querySelectorAll('[role=menuitem]')].find((m) => m.getClientRects().length && /Cài đặt|Settings/.test(m.innerText)), 2500);
       if (!item) return { err: 'Không mở được menu Cài đặt' };
       item.click();
       for (let i = 0; i < 20; i++) {
@@ -354,10 +367,12 @@ class MuseSession {
       return { err: 'Không đọc được mục Mức sử dụng' };
     });
     await page.keyboard.press('Escape').catch(() => {});
-    await page.waitForTimeout(400);
+    if (!checkOnly) await page.waitForTimeout(400);
     await checkDisconnected(page);
     if (raw.err) throw new Error(raw.err);
-    return parseUsage(raw.text);
+    const usage = parseUsage(raw.text);
+    if (usage.planUsed === undefined) throw new Error('Không đọc được phần trăm hạn mức');
+    return usage;
   }
 
   // Mở hộp thoại "Đặt lại Muse", điền tên tác nhân và trả về nút xác nhận (CHƯA bấm).

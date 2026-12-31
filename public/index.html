@@ -419,6 +419,7 @@
     <div class="noacc" id="dataNote" hidden></div>
     <div class="noacc lim-note" hidden></div><div class="noacc acc-note" hidden></div>
     <div class="login-bar" id="resetBar" hidden></div>
+    <div class="login-bar" id="checkBar" role="status" hidden></div>
     <div class="login-bar" id="loginBar" hidden></div>
     <div class="login-bar" id="winBar" hidden></div>
     <div class="acc-tools" id="accTools" hidden>
@@ -456,6 +457,8 @@
         <label class="switch"><input type="checkbox" id="showBrowser"><span></span></label></div>
       <div class="setrow"><div><div class="st-t">Số luồng tối đa</div><div class="small mut">Số tài khoản chạy cùng lúc. VD có 10 tài khoản, để 5 thì chỉ 5 tài khoản chạy; tài khoản nào tự tắt/hết hạn mức thì lấy tài khoản khác vào. Để 0 là dùng tất cả.</div></div>
         <div class="num-unit"><input type="number" id="maxThreads" min="0" max="100"><span class="small mut">luồng</span></div></div>
+      <div class="setrow"><div><div class="st-t">Số luồng kiểm tra tài khoản</div><div class="small mut">Từ 1 đến 10, mặc định 5. Khi đang tạo ảnh hoặc video, tool giới hạn ở 2 luồng kiểm tra.</div></div>
+        <div class="num-unit"><input type="number" id="checkParallel" aria-label="Số luồng kiểm tra tài khoản" min="1" max="10"><span class="small mut">luồng</span></div></div>
       <div class="setrow"><div><div class="st-t">Khi nào tài khoản nghỉ chờ reset</div><div class="small mut" id="limHelp"></div><div class="small" id="limStat" style="margin-top:4px" hidden></div></div>
         <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-end;flex:none"><div class="seg sm" id="limSeg"><button onclick="setAuto(true)">Tự động</button><button onclick="setAuto(false)">Tự đặt mức %</button></div>
         <div class="num-unit" id="limBox"><input type="number" id="usageLimit" min="0" max="100"><span class="small mut">%</span></div></div></div>
@@ -649,6 +652,9 @@ function accInfo(a) {
   }
   if (a.status === 'exhausted') return { key: 'wait', on: false, cls: 'wait', icon: '🕒', label: 'Hết hạn mức', text: a.resetOn ? `Reset hạn mức vào ${fmtDay(a.resetOn)}. Tool tự kiểm tra lại.` : 'Tool tự kiểm tra lại 6 tiếng một lần.' };
   if (a.holding) return { key: 'run', on: true, cls: 'run', icon: '⏳', label: 'Chờ video đã gửi', text: 'Tài khoản đang giữ một prompt đã gửi, tool sẽ quay lại khung chat để chờ tiếp.' };
+  if (a.lastCheck?.result === 'failed' && !(a.usage?.checkedAt > a.lastCheck.at || a.lastOkAt > a.lastCheck.at)) {
+    return { key: 'check', on, cls: 'check', icon: '⚠', label: 'Kiểm tra thất bại', text: 'Chưa xác nhận được hạn mức. Tài khoản vẫn bật, bấm Kiểm tra để thử lại.' };
+  }
   const warn = a.strikes ? `Vừa lỗi ${a.strikes}/3 prompt liên tiếp: ${esc(String(a.lastError || '').slice(0, 120))}` : a.over ? 'Bạn đã bật dù quá mức tự tắt, chạy tới khi Muse từ chối.' : a.status === 'new' ? 'Chưa kiểm tra hạn mức, tool sẽ đọc khi nhận việc.' : 'Đang chờ nhận prompt.';
   return { key: 'ready', on: true, cls: 'ok', icon: '✓', label: 'Sẵn sàng', text: warn };
 }
@@ -1018,7 +1024,17 @@ function fillSelect(el, first, list, cur) {
   el.value = cur;
 }
 const countBy = (f) => { const m = new Map(); state.accounts.forEach((a) => { const v = f(a); m.set(v, (m.get(v) || 0) + 1); }); return m; };
+function renderChecks() {
+  const c = state.checks, bar = $('checkBar');
+  const active = c && c.running + c.waiting;
+  if (!active && !bar.hidden && c) toast('Đã kiểm tra ' + (c.total - c.skipped) + ' tài khoản' + (c.skipped ? ' · Bỏ qua ' + c.skipped : ''));
+  bar.hidden = !active;
+  if (!active) return;
+  const done = c.total - active - c.skipped;
+  bar.textContent = 'Đã kiểm tra ' + done + '/' + c.total + ' · Đang kiểm tra ' + c.running + ' · Đang chờ ' + c.waiting + (c.skipped ? ' · Bỏ qua ' + c.skipped : '');
+}
 function renderAccs() {
+  renderChecks();
   const el = $('accs');
   const rr = state.accounts.filter((a) => a.resetting === 'run').length, rw = state.accounts.filter((a) => a.resetting === 'wait').length;
   $('resetBar').hidden = !(rr + rw);
@@ -1087,6 +1103,16 @@ function mainAct(a, i) {
   return '';
 }
 const accSwitch = (a, i, k) => (a.checkpoint ? '' : `<label class="switch" title="${i.on ? 'Đang bật, bấm để tắt' : i.key === 'wait' ? 'Đang tự tắt, bấm để bật ngay' : i.key === 'login' ? 'Bấm để đăng nhập lại và bật' : 'Đang tắt, bấm để bật'}"><input type="checkbox" data-k="${k}-${a.id}" aria-label="Bật ${esc(accTitle(a))}" ${i.on ? 'checked' : ''} ${a.status === 'login' || a.resetting ? 'disabled' : ''} onchange="setOn('${a.id}',this.checked)"><span></span></label>`);
+function checkNote(a, detail = false) {
+  const c = a.lastCheck;
+  if (!c || a.status === 'checking') return '';
+  const ok = c.result === 'ok', when = fmtFull(c.at);
+  const label = ok ? 'Đã đọc hạn mức' : esc(c.reason || 'Kiểm tra lỗi');
+  const time = Math.max(1, Math.round(c.ms / 1000)) + ' giây';
+  const full = 'Kiểm tra lúc ' + when + ' · ' + time + ' · ' + label;
+  return '<div class="small ' + (ok ? 'mut' : 'err') + '" title="' + full + '">' +
+    (detail ? full : label + ' · ' + when.slice(0, 11)) + '</div>';
+}
 function accRow(a, n) {
   const i = accInfo(a), main = mainAct(a, i), sub = accSub(a);
   const cell = (f, html, tip) => `<button class="cell" data-k="${f}-${a.id}" onclick="openCell(event,'${a.id}','${f}')" title="${esc(tip)}">${html}</button>`;
@@ -1100,7 +1126,7 @@ function accRow(a, n) {
     <td class="c-ck">${cell('cookie', ck, 'Chép hoặc dán cookie mới')}</td>
     <td class="c-proxy">${cell('proxy', `<span class="geo">${flagImg(a.geo && a.geo.cc)}${a.geo ? esc(a.geo.cc) : '?'}${a.geo && a.geo.was ? '<span class="moved">⚠ đổi nước</span>' : ''}</span><small>${a.nextProxy ? 'Chờ đổi proxy' : a.proxy ? esc(a.proxy) : 'Mạng máy'}</small>`, a.nextProxy ? `Đang chạy dở, xong thì chuyển sang ${a.nextProxy}` : geoTip(a))}</td>
     <td class="c-quota">${quotaCell(a)}</td>
-    <td class="c-st"><button class="st k-${i.cls}" data-k="s-${a.id}" onclick="openDrawer('${a.id}')" title="${i.text}">${i.label}</button>${main}${a.resetting ? '' : a.resetCancelled ? '<div class="small mut">Đã huỷ đặt lại, chưa xoá gì</div>' : a.resetErr ? `<button class="note-err" data-k="r-${a.id}" onclick="openDrawer('${a.id}')" title="${esc(a.resetErr)}">⚠ Đặt lại Muse lỗi</button>` : ''}</td>
+    <td class="c-st"><button class="st k-${i.cls}" data-k="s-${a.id}" onclick="openDrawer('${a.id}')" title="${i.text}">${i.label}</button>${main}${checkNote(a)}${a.resetting ? '' : a.resetCancelled ? '<div class="small mut">Đã huỷ đặt lại, chưa xoá gì</div>' : a.resetErr ? `<button class="note-err" data-k="r-${a.id}" onclick="openDrawer('${a.id}')" title="${esc(a.resetErr)}">⚠ Đặt lại Muse lỗi</button>` : ''}</td>
     <td class="c-act"><div>${accSwitch(a, i, 'w')}<button class="sm" data-k="x-${a.id}" aria-label="Thao tác khác" title="Thao tác khác" onclick="openMenu(event,'${a.id}')">⋯</button></div></td></tr>`;
 }
 // ---- Bảng nhỏ bật lên cạnh chỗ bấm: menu ⋯ và ô xem/sửa từng mục ----
@@ -1204,6 +1230,7 @@ function renderDrawer() {
   const info = (t, v) => `<div class="dr"><span class="mut">${t}</span><span class="v">${v}</span></div>`;
   const none = '<span class="mut">Trống</span>';
   putHtml(el, `<div class="dh"><span class="acc-no">${idx + 1}</span><b title="${esc(accTitle(a))}">${esc(accTitle(a))}</b>${accSwitch(a, i, 'dw')}<button class="sm ghost" data-k="dx" aria-label="Đóng" onclick="closeDrawer()">✕</button></div>
+    ${checkNote(a, true)}
     <div class="ds k-${i.cls}"><b>${i.label}</b><div>${i.text}</div>${raw && !i.text.includes(esc(raw).slice(0, 60)) ? `<div class="small raw">${esc(raw)}</div>` : ''}</div>
     ${a.resetErr ? `<div class="acc-err">⚠ Đặt lại Muse lỗi: ${esc(a.resetErr)}</div>` : ''}<div class="da">${mainAct(a, i).replace('data-k="m-', 'data-k="dm-')}</div>
     <h4>Hạn mức tuần</h4>${quotaCell(a)}
@@ -2128,6 +2155,16 @@ function renderBadges() {
   }
 }
 $('showBrowser').onchange = () => post('/api/settings', { headless: !$('showBrowser').checked }).then(() => toast('Áp dụng cho lượt tạo tiếp theo'));
+$('checkParallel').onchange = async () => {
+  const input = $('checkParallel');
+  const n = Math.max(1, Math.min(10, Math.round(+input.value) || 5));
+  try {
+    await api('/api/settings', { method: 'POST', json: { checkParallel: n } });
+    input.value = n;
+    toast('Đã lưu ' + n + ' luồng kiểm tra');
+    refresh(true);
+  } catch (e) { input.value = state.settings.checkParallel || 5; toast(e.message, true); }
+};
 $('maxThreads').onchange = () => post('/api/settings', { maxThreads: $('maxThreads').value }).then(() => { toast('Đã lưu'); refresh(true); });
 $('usageLimit').onchange = () => post('/api/settings', { usageLimit: $('usageLimit').value }).then(() => { toast('Đã lưu'); refresh(true); });
 const setAuto = (on) => post('/api/settings', { usageAuto: on }).then(() => { toast(on ? 'Đã bật Tự động' : 'Đã chuyển sang tự đặt mức %'); refresh(true); });
@@ -2158,6 +2195,7 @@ async function refresh(force) {
   loaded = new Map();
   for (const k of ['video', 'image']) for (const g of state.view[k].batches) for (const j of g.jobs) loaded.set(j.id, j);
   renderAll();
+  if (document.activeElement !== $('checkParallel')) $('checkParallel').value = state.settings.checkParallel || 5;
   if (document.activeElement !== $('maxThreads')) $('maxThreads').value = state.settings.maxThreads || 0;
   const auto = !!state.settings.usageAuto;
   $('limSeg').children[0].className = auto ? 'on' : ''; $('limSeg').children[1].className = auto ? '' : 'on';
