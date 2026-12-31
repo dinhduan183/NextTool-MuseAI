@@ -470,10 +470,22 @@ async function dropSession(acc) {
 
 // Đọc hạn mức của tài khoản. Không tự đổi trạng thái busy (người gọi lo).
 // soft: không vào được Muse thì chưa kết luận cookie lỗi (để luật 3 prompt liên tiếp quyết định).
-async function readUsage(acc, soft, options) {
+async function readUsage(acc, soft, { checkOnly = false, manual = false } = {}) {
   const s = getSession(acc);
   try {
-    acc.usage = await s.readUsage(options);
+    acc.usage = await s.readUsage({ checkOnly });
+    // Chỉ lần kiểm tra do người dùng yêu cầu mới xoá lỗi prompt cũ.
+    // Giữ các khoá khác và thời gian nghỉ khi vẫn có video đang tạo.
+    if (manual && !acc.checkpoint && Number.isFinite(acc.usage.planUsed)) {
+      const b = acc.block;
+      const pageFault = b?.reason === 'busy' && b.fault && !b.busyLate && !b.afterReset;
+      if (b?.reason === 'error' || pageFault || (!b && (acc.strikes || acc.warn))) {
+        clearStrikes(acc);
+        if (pageFault) delete acc.block;
+        acc.lastError = null;
+        saveJobs();
+      }
+    }
     if (acc.warn && acc.warn.login) delete acc.warn; // vào lại được Muse
     if (acc.proxy) pool.mark(acc.proxy, true);
     if (acc.block && acc.block.reason === 'proxy') unblockKeepLate(acc); // proxy chạy lại
@@ -725,13 +737,8 @@ async function checkAccount(acc, auto) {
   const seenGeo = geoOf(acc);
   if (asked || !seenGeo || !seenGeo.cc || Date.now() - seenGeo.at > GEO_TTL) findGeo(acc);
   try {
-    await readUsage(acc, auto, { checkOnly: true });
+    await readUsage(acc, auto, { checkOnly: true, manual: asked });
     acc.lastCheck = { at: Date.now(), ms: Date.now() - started, result: 'ok' };
-    if (asked && acc.block && acc.block.cookie) { // vào được Muse nên không còn là lỗi đăng nhập
-      unblock(acc);
-      applyQuota(acc);
-      if (acc.block) acc.status = 'limited';
-    }
   } catch (e) {
     const disconnected = e.code === 'MUSE_DISCONNECTED';
     const reason = disconnected ? 'Muse đã ngắt kết nối' : acc.status === 'invalid' ? 'Cần đăng nhập'
