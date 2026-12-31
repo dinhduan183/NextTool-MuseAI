@@ -429,7 +429,7 @@
     </div>
     <div id="accs"></div>
     <div class="sel-bar" id="selBar" hidden><b id="selCount"></b><button class="sm ghost" onclick="clearSel()" title="Phím tắt: Esc">Bỏ chọn</button><span class="sp"></span>
-      <button class="sm primary" data-cp="1" onclick="verified([...accSel].filter((id)=>state.accounts.find((a)=>a.id===id)?.checkpoint))">✓ Đã xác minh, dùng lại</button>
+      <button class="sm primary" data-cp="1" onclick="verified([...accSel].filter((id)=>state.accounts.some((a)=>a.id===id && a.checkpoint && !a.museDisconnected)))">✓ Đã xác minh, dùng lại</button>
       <button class="sm" data-cp="0" onclick="bulkAct('check')">↻ Kiểm tra</button>
       <button class="sm" data-cp="0" onclick="bulkAct('enable')">Bật</button><button class="sm" data-cp="0" onclick="bulkAct('disable')">Tắt</button>
       <button class="sm" onclick="bulkGroup()">Chuyển nhóm</button><button class="sm" onclick="bulkProxy()">Proxy</button>
@@ -625,6 +625,7 @@ function accInfo(a) {
   if (a.status === 'checking') return { key: 'run', on, cls: 'run', icon: '↻', label: 'Đang kiểm tra', text: 'Đang đọc hạn mức trên Muse…' };
   if (a.running && a.wait) return { key: 'run', on, cls: 'run', icon: '⏳', label: a.wait.why === 'ask' ? 'Đang chờ Muse' : 'Muse quá tải', text: waitText(a.wait) + '. Tài khoản không nhận prompt mới cho tới khi có kết quả.' };
   if (a.running) return { key: 'run', on, cls: 'run', icon: '⏳', label: 'Đang tạo', text: 'Muse đang tạo video/ảnh cho tài khoản này.' };
+  if (a.checkpoint && a.museDisconnected) return { key: 'cp', on: false, cls: 'check', icon: '⚠', label: 'Muse đã ngắt kết nối', text: 'Tài khoản đã tắt. Cần gửi phiếu yêu cầu hỗ trợ cho Meta để kết nối lại.' };
   if (a.checkpoint) return { key: 'cp', on: false, cls: 'check', icon: '🛡', label: 'Bị checkpoint', text: `Meta bắt xác minh từ ${fmtDay(a.checkpoint)}. Tool không dùng tài khoản này nữa.${/Meta bắt xác minh/.test(a.lastError || '') ? '' : ' ' + esc(a.lastError || '')}` };
   if (!a.enabled) return { key: 'off', on: false, cls: 'off', icon: '⏻', label: 'Đã tắt', text: 'Tài khoản không nhận việc cho tới khi bạn bật lại.' };
   if (a.status === 'invalid' || (b && b.cookie)) {
@@ -678,7 +679,7 @@ const byGroup = (k) => (a) => accGroupOf(a) === k;
 const ACC_FILTERS = {
   all: ['Tất cả', () => true, ''], active: ['Hoạt động', byGroup('active'), 'Đang tạo hoặc sẵn sàng nhận prompt'], rest: ['Đang nghỉ', byGroup('rest'), 'Tool tự bật lại, bạn không cần làm gì'],
   todo: ['Cần bạn xử lý', byGroup('todo'), 'Mất đăng nhập, lỗi liên tiếp hoặc không hỗ trợ vùng'], off: ['Đã tắt', byGroup('off'), 'Bạn đã tắt, tool không tự bật lại'],
-  cp: ['Checkpoint', byGroup('cp'), 'Meta bắt xác minh. Tool không dùng và không tự bật lại'],
+  cp: ['Checkpoint', byGroup('cp'), 'Meta bắt xác minh hoặc Muse đã ngắt kết nối. Tool không dùng và không tự bật lại'],
 };
 const setOn = (id, on) => api('/api/accounts/' + id, { method: 'PATCH', json: { enabled: on } }).then((a) => { refresh(true); if (on && a.status === 'invalid') loginAcc(id); }).catch((e) => { toast(e.message, true); refresh(true); });
 // Bộ lọc và cách sắp xếp, nhớ trên máy này cho lần mở sau.
@@ -1051,7 +1052,7 @@ function renderAccs() {
   for (const id of [...accSel]) if (!accVisible.includes(id)) accSel.delete(id);
   const picked = seen.filter((a) => accSel.has(a.id)), cps = picked.filter((a) => a.checkpoint).length;
   $('selBar').hidden = !picked.length;
-  $('selBar').querySelectorAll('[data-cp]').forEach((b) => { b.hidden = b.dataset.cp === '1' ? !cps : cps === picked.length; });
+  $('selBar').querySelectorAll('[data-cp]').forEach((b) => { b.hidden = b.dataset.cp === '1' ? !picked.some((a) => a.checkpoint && !a.museDisconnected) : cps === picked.length; });
   $('selCount').textContent = `Đã chọn ${picked.length}`;
   const th = (k, t) => `<button data-k="h-${k}" onclick="sortAcc('${k}')" title="Bấm để sắp xếp">${t}<span class="ar">${accView.sort === k && k !== 'no' ? (accView.up ? '▲' : '▼') : ''}</span></button>`;
   const all = seen.length && picked.length === seen.length;
@@ -1078,6 +1079,7 @@ function mainAct(a, i) {
   const b = (txt, fn, tip = '', off) => `<button class="sm" data-k="m-${a.id}" ${off ? 'disabled' : ''} onclick="${fn}" title="${tip}">${txt}</button>`;
   if (a.resetting === 'wait') return b('Bỏ qua', `cancelResets(['${a.id}'])`);
   if (a.status === 'login' && state.autoLogin) return b('Bỏ qua', `loginCtl('skip','${a.id}')`);
+  if (a.museDisconnected) return '';
   if (i.key === 'cp') return b('Đã xác minh, dùng lại', `verified(['${a.id}'])`, 'Bạn đã tự xác minh với Meta: tool đăng nhập lại, được thì đưa tài khoản về sử dụng');
   if (i.cls === 'login') return b('Đăng nhập lại', `checkAcc('${a.id}')`, canAuto(a) ? 'Tự đăng nhập bằng mật khẩu / link OTP đã lưu, rồi cập nhật hạn mức' : 'Mở cửa sổ muse.ai để bạn đăng nhập, rồi cập nhật hạn mức', a.busy);
   if (a.block && a.block.reason === 'proxy' && i.key === 'check') return b('Sửa proxy', `openCell(event,'${a.id}','proxy')`);
@@ -1127,7 +1129,7 @@ addEventListener('resize', () => closePop());
 function accActs(a) {
   const i = accInfo(a), off = a.busy || a.status === 'login';
   const it = (txt, fn, dis) => `<button ${dis ? 'disabled' : ''} onclick="closePop();${fn}">${txt}</button>`;
-  return `${a.checkpoint ? it('🔑 Tự đăng nhập bằng cửa sổ', `loginAcc('${a.id}')`, off) : it('↻ Kiểm tra', `checkAcc('${a.id}')`, off)}
+  return `${a.museDisconnected ? '' : a.checkpoint ? it('🔑 Tự đăng nhập bằng cửa sổ', `loginAcc('${a.id}')`, off) : it('↻ Kiểm tra', `checkAcc('${a.id}')`, off)}
     ${it('🌐 Mở muse.ai', `openMuse('${a.id}')`)}
     ${it('♻ Đặt lại Muse', `resetAcc(['${a.id}'])`, off || a.resetting || a.status === 'invalid' || a.checkpoint)}
     ${it('✏️ Sửa', `openAcc('${a.id}')`)}

@@ -136,6 +136,21 @@ function clickFault(e) {
 const CONFIRM_WAIT = 5; // giây đếm ngược trước khi bấm xác nhận Đặt lại, để người dùng kịp huỷ
 const cancelled = () => Object.assign(new Error('Đã huỷ đặt lại, chưa xoá gì'), { cancelled: true });
 
+// Chỉ nhận màn hình yêu cầu hỗ trợ, tránh nhầm tin nhắn hoặc mất mạng tạm thời.
+async function checkDisconnected(page) {
+  const blocked = await page.evaluate((input) => {
+    const visible = (el) => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+    if ([...document.querySelectorAll(input)].some(visible)) return false;
+    const support = [...document.querySelectorAll('button, a, [role="button"]')].some((el) =>
+      visible(el) && /^(?:Gửi phiếu yêu cầu hỗ trợ|(?:Submit|Send|Open|Create) (?:a )?support ticket)$/i.test((el.innerText || el.textContent || "").trim().replace(/\s+/g, ' ')));
+    if (!support) return false;
+    const text = document.body.innerText.replace(/\s+/g, ' ');
+    return /Đã ngắt kết nối Muse|Muse (?:has been |is )?disconnected|disconnected Muse/i.test(text)
+      && /bảo vệ thông tin|protect your (?:information|info|data)|to reconnect/i.test(text);
+  }, INPUT_SEL);
+  if (blocked) throw Object.assign(new Error('Muse đã ngắt kết nối. Cần gửi phiếu yêu cầu hỗ trợ cho Meta.'), { code: 'MUSE_DISCONNECTED' });
+}
+
 // Mỗi tài khoản giữ 1 context + 1 tab muse.ai.
 // opts.show = { who, slot, slots }: mở bằng cửa sổ thật cho người dùng xem (Đặt lại Muse). Người dùng đóng cửa sổ thì
 // this.gone = true, các lần mở sau chuyển sang chạy ngầm.
@@ -169,7 +184,7 @@ class MuseSession {
 
   // Trang chậm thì tự mở lại 1 lần. Mất đăng nhập (hiện màn hình đăng nhập) thì báo ngay.
   async open() {
-    if (this.page && !this.page.isClosed()) return;
+    if (this.page && !this.page.isClosed()) return checkDisconnected(this.page);
     for (let attempt = 1; ; attempt++) {
       const show = !this.gone && this.opts.show;
       const b = show ? await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] }) : await getBrowser(this.opts.headless);
@@ -199,7 +214,7 @@ class MuseSession {
         }
         await ctx.close().catch(() => {});
         if (mine) { this.context = null; this.page = null; }
-        if (!mine || attempt >= 2 || /cookie/i.test(e.message)) throw e;
+        if (!mine || attempt >= 2 || e.code === 'MUSE_DISCONNECTED' || /cookie/i.test(e.message)) throw e;
       }
     }
   }
@@ -209,6 +224,7 @@ class MuseSession {
     // Ô chat hiện trước khi Muse kết nối xong; gửi sớm sẽ bị nuốt mất.
     await page.getByText(/Đã kết nối|Connected/).first().waitFor({ state: 'visible', timeout: 40000 }).catch(() => {});
     await page.waitForTimeout(2000);
+    await checkDisconnected(page);
     await this.keepCookies();
   }
   // Tải lại trang trong cùng phiên.
@@ -240,6 +256,7 @@ class MuseSession {
     let seen = 0; // màn hình đăng nhập phải đứng yên vài giây, không phải chỉ thoáng qua lúc tải
     while (Date.now() < end) {
       if (await chat.isVisible()) return;
+      await checkDisconnected(page);
       seen = (await login.isVisible()) ? seen + 1 : 0;
       if (seen >= 5) throw new Error('Mất đăng nhập Muse, cookie đã hết hạn');
       await page.waitForTimeout(1000);
@@ -338,6 +355,7 @@ class MuseSession {
     });
     await page.keyboard.press('Escape').catch(() => {});
     await page.waitForTimeout(400);
+    await checkDisconnected(page);
     if (raw.err) throw new Error(raw.err);
     return parseUsage(raw.text);
   }
@@ -484,6 +502,7 @@ class MuseSession {
   // Đọc cả khung chat theo thứ tự từ trên xuống → [{ text, own }, { video: id }, { image: src }], xem matchChat.
   // sents: nguyên văn các tin nhắn đã gửi mà không có mã (ảnh, hoặc prompt gửi từ bản cũ).
   async scan(sents) {
+    await checkDisconnected(this.page);
     return this.page.evaluate(({ sents, OWN }) => {
       const norm = (s) => s.replace(/\s+/g, ' ').trim();
       const own = new RegExp(OWN), want = new Set(sents.map(norm)), longest = Math.max(0, ...[...want].map((x) => x.length));
@@ -655,6 +674,7 @@ class MuseSession {
           await check();
           if (entered && e.notSent) { entered = false; onUnsent(); }
           if (t >= 2 || e.proxy || !this.context) throw e;
+          await checkDisconnected(this.page);
           log(`${e.message.split('\n')[0]} → tải lại trang và thử lại 1 lần`);
           await this.refresh();
           if (entered) {

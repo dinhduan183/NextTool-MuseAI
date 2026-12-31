@@ -201,9 +201,16 @@ function setCheckpoint(acc) {
   delete acc.warn;
   delete acc.resetDue;
 }
+function markDisconnected(acc, e) {
+  setCheckpoint(acc);
+  acc.museDisconnected = true;
+  acc.status = 'limited';
+  acc.lastError = e.message;
+}
 function leaveCheckpoint(acc) {
   if (!acc.checkpoint) return;
   delete acc.checkpoint;
+  delete acc.museDisconnected;
   acc.enabled = true;
 }
 // Người dùng gạt công tắc BẬT: bỏ mọi lý do đang tắt và cho chạy lại. Mất đăng nhập thì làm như nút Kiểm tra. Trả về kết quả smartCheck.
@@ -429,7 +436,7 @@ let stopping = false; // đang tắt tool
 const busy = new Set(); // accountId đang chạy job hoặc đang kiểm tra
 
 const publicAcc = (a) => ({
-  id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, checkpoint: a.checkpoint || null, status: a.status, was: a.was || null, lastError: a.lastError,
+  id: a.id, name: a.name, group: a.group || '', enabled: a.enabled, checkpoint: a.checkpoint || null, museDisconnected: !!a.museDisconnected, status: a.status, was: a.was || null, lastError: a.lastError,
   resetting: resetting.get(a.id) || null, resetMsg: resetMsg.get(a.id) || null, resetErr: a.resetErr || null, resetCancelled: Date.now() - (resetCancelled.get(a.id) || 0) < 60000, resetDue: a.resetDue || null, resetAt: a.resetAt || null,
   warn: a.warn || null, strikes: a.strikes || 0, done: a.done || 0, busy: busy.has(a.id), usage: a.usage || null,
   block: a.block ? { ...a.block, until: blockUntil(a.block), week: isWeekLimit(a.block), late: !!a.block.since && Date.now() - a.block.since > RESET_LATE } : null, resetSeenAt: a.resetSeenAt || null, nextReset: Number.isFinite(nextReset(a)) ? nextReset(a) : null, resetOn: resetTime(a.usage), over: !!a.quotaSkip, weekVideos: weekVideos(a).length, lastOkAt: a.lastOkAt || null,
@@ -475,7 +482,8 @@ async function readUsage(acc, soft) {
     acc.status = acc.usage.exhausted ? 'exhausted' : 'ok';
     acc.lastError = acc.usage.exhausted ? 'Đã hết hạn mức sử dụng' : null;
   } catch (e) {
-    if (/cookie/i.test(e.message)) {
+    if (e.code === 'MUSE_DISCONNECTED') markDisconnected(acc, e);
+    else if (/cookie/i.test(e.message)) {
       await dropSession(acc);
       if (!soft && !(await netFault(acc))) { acc.status = 'invalid'; warnAcc(acc, e.message); } // mất mạng thì chưa kết luận cookie lỗi
       acc.lastError = e.message;
@@ -723,6 +731,7 @@ async function checkAccount(acc, auto) {
       if (acc.block) acc.status = 'limited';
     }
   } catch (e) {
+    if (e.code === 'MUSE_DISCONNECTED') return;
     if (acc.status === 'checking') acc.status = prev === 'checking' ? 'new' : prev;
     if (acc.proxy && acc.status !== 'invalid' && !/cookie/i.test(e.message) && (await netFault(acc, e)) === 'proxy') {
       if (acc.block && acc.block.reason === 'proxy') acc.block.until = Date.now() + PROXY_REST;
@@ -804,7 +813,7 @@ async function runJob(acc, job) {
     // Kiểm tra hạn mức trước khi chạy nếu số liệu đã cũ.
     if (!back && (!acc.usage || Date.now() - acc.usage.checkedAt > USAGE_TTL)) {
       log('Kiểm tra hạn mức tài khoản…');
-      await readUsage(acc, true).catch((e) => { if (/cookie/i.test(e.message)) throw e; });
+      await readUsage(acc, true).catch((e) => { if (e.code === 'MUSE_DISCONNECTED' || /cookie/i.test(e.message)) throw e; });
       if (acc.usage) log(`Hạn mức: đã dùng ${acc.usage.planUsed}%`);
     }
     if (job.stopReq) throw Object.assign(new Error('Đã dừng'), { halt: 'stop' });
@@ -846,6 +855,7 @@ async function runJob(acc, job) {
     await readUsage(acc, true).then(() => { if (!back && !r.old) addCost(job, before, acc.usage); if (acc.block && acc.block.reason === 'quota') noteLimit(acc, false); }).catch(() => {});
   } catch (e) {
     const msg = e.message.split('\n')[0];
+    if (e.code === 'MUSE_DISCONNECTED') markDisconnected(acc, e);
     if (!own()) { // đã có video từ tài khoản khác
       if (e.told) debtsOf(acc, job).told([code]);
       await dropSession(acc);
@@ -868,6 +878,11 @@ async function runJob(acc, job) {
       job.busyAt = acc.id;
       noteLate(acc, job, { cancel: true, told: !!e.told });
       if (!acc.block) restBusy(acc, { busyLate: true });
+      await dropSession(acc);
+    } else if (e.code === 'MUSE_DISCONNECTED') {
+      held = !!job.sentAt;
+      requeue = !held;
+      log(msg + (held ? ' Giữ prompt đã gửi, bấm Bỏ qua để chuyển tài khoản.' : ' Chuyển prompt chưa gửi sang tài khoản khác.'));
       await dropSession(acc);
     } else if (job.sentAt && !replyKind(e.message)) {
       // Đã gửi mà tool không chờ tiếp được: giữ nguyên ở tài khoản này rồi quay lại, không giao cho ai khác để khỏi tạo trùng.
@@ -1091,7 +1106,7 @@ async function writeZip(out, files) {
 function reopen() {
   const now = Date.now();
   pumpDue();
-  const due = accounts.filter((a) => a.block && blockUntil(a.block) && now > blockUntil(a.block) && !busy.has(a.id));
+  const due = accounts.filter((a) => !a.checkpoint && a.block && blockUntil(a.block) && now > blockUntil(a.block) && !busy.has(a.id));
   if (!due.length) return;
   const probe = [], open = [];
   for (const a of due) {
@@ -1538,7 +1553,7 @@ app.post('/api/accounts/bulk-act', (req, res) => {
   let n = list.length;
   if (action === 'check') return res.json(smartCheck(list));
   else if (action === 'verified') { // người dùng đã tự xác minh: đăng nhập lại, được thì mới ra khỏi tab Checkpoint
-    const cp = list.filter((a) => a.checkpoint && !busy.has(a.id) && a.status !== 'login'), login = cp.filter((a) => loginCtl && loginCtl.hasLogin(a));
+    const cp = list.filter((a) => a.checkpoint && !a.museDisconnected && !busy.has(a.id) && a.status !== 'login'), login = cp.filter((a) => loginCtl && loginCtl.hasLogin(a));
     if (login.length) loginCtl.startLogin(login);
     return res.json({ count: login.length, skipped: list.length - cp.length, manual: cp.filter((a) => !login.includes(a)).map((a) => a.name) });
   }
