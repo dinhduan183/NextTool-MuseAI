@@ -32,8 +32,15 @@ async function readOtp(page, url) {
 }
 
 // Link hộp thư kiểu Mailluna: https://mailluna.io.vn/<email>_read_mailbox_otp. Trang này lấy thư từ /public/messages (JSON),
-// nên đọc thẳng ở đó, không cần mở trang. Trả về địa chỉ JSON, null nếu không phải loại link này.
+// nên đọc thẳng ở đó, không cần mở trang. Hộp thư tempmail.plus (https://tempmail.plus/en/?<email>) cũng vậy, ở /api/mails.
+// Trả về địa chỉ JSON, null nếu không phải loại link này.
 function mailboxApi(url) {
+  const t = /^https?:\/\/(?:www\.)?tempmail\.plus\/[^?#]*\?([^&#=]+(?:@|%40)[^&#=]+)/i.exec(url || '');
+  if (t) {
+    let email = t[1];
+    try { email = decodeURIComponent(email); } catch {}
+    return `https://tempmail.plus/api/mails?email=${encodeURIComponent(email)}&limit=20&epin=`;
+  }
   const m = /^(https?:\/\/[^/]+)\/([^/?#]+)_read_mailbox_otp\/?(?:[?#].*)?$/i.exec(url || '');
   if (!m) return null;
   let email = m[2];
@@ -50,6 +57,11 @@ function pickOtp(messages) {
 async function readMailbox(request, api) {
   const r = await request.get(api, { headers: { Accept: 'application/json' }, timeout: 20000 });
   const d = await r.json().catch(() => null);
+  // tempmail.plus: danh sách ở mail_list, tên trường khác Mailluna.
+  if (r.ok() && d && d.result !== false && Array.isArray(d.mail_list)) {
+    return pickOtp(d.mail_list.map((m) => ({ id: m.mail_id, sender: `${m.from_name || ''} ${m.from_mail || ''}`, subject: m.subject, received_at: m.timestamp })));
+  }
+  if (d && d.result === false) throw new Error('tempmail.plus không cho đọc hộp thư (có thể hộp thư đặt mã PIN hoặc sai địa chỉ)');
   if (!r.ok() || !d || !Array.isArray(d.messages)) throw new Error(`hộp thư trả lỗi ${(d && d.error) || r.status()}`);
   return pickOtp(d.messages);
 }
@@ -90,11 +102,7 @@ async function isCheckpoint(page) {
   return page.getByText(CHECKPOINT_TEXT).first().isVisible().catch(() => false);
 }
 
-// Trang hộp thư tạm tool không đọc mã được → bỏ qua link, chỉ đăng nhập bằng mật khẩu.
-const UNREADABLE_OTP = /^https?:\/\/([^/]+\.)?tempmail\.plus(\/|$)/i;
-
 async function autoLogin({ email, password, otpUrl, log = () => {}, timeoutMs = 5 * 60000, slot = 0, slots = 1, ctl = {}, who, proxy }) {
-  if (UNREADABLE_OTP.test(otpUrl || '')) otpUrl = '';
   const b = await chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] });
   ctl.browser = b; // để người dùng dừng / bỏ qua giữa chừng
   try {

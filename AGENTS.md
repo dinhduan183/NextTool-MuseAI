@@ -1,6 +1,6 @@
 # ToolMuse (NextTool - Muse AI): tài liệu cho agent và chuyên gia
 
-Cập nhật 31/12/2026, v3.3.0. Cách cài và cách dùng: xem `README.md`.
+Cập nhật 31/12/2026, v3.4.0. Cách cài và cách dùng: xem `README.md`.
 
 ## 1. Mục đích
 
@@ -22,7 +22,7 @@ Tool cần làm tốt các việc sau:
 
 ## 3. Cấu trúc
 
-Node.js 18+, Express, Playwright (Chromium). Không có bước build. Chạy `node --test scheduler.test.js usage.test.js download.test.js` để kiểm thử điều phối, đọc hạn mức và tải video trên trang giả lập trong Chromium. Các bài kiểm thử không mở `data/` hay gọi Muse thật.
+Node.js 18+, Express, Playwright (Chromium). Không có bước build. Chạy `node --test scheduler.test.js usage.test.js download.test.js otp.test.js` để kiểm thử điều phối, đọc hạn mức, tải video và đọc mã OTP trên trang giả lập trong Chromium. Các bài kiểm thử không mở `data/` hay gọi Muse thật.
 
 | File | Việc |
 |---|---|
@@ -81,7 +81,7 @@ Với dòng 9, prompt đã lỗi ở 3 tài khoản đang chạy tốt thì kế
 
 **Đặt lại Muse** (`reset`, `waitReady` trong `muse.js`; `runReset`, `pumpDue`, `canAutoReset` trong `server.js`). Chỉ bấm xác nhận đúng 1 lần. Người dùng tự bấm thì chạy trong cửa sổ thật (`opts.show`), dải tên ghi bước đang làm, đếm ngược 5 giây trước khi xác nhận: đóng cửa sổ trước đó là huỷ (`e.cancelled`), đóng sau đó thì tool kiểm tra tiếp ở chế độ ngầm. Xong thì cửa sổ tự đóng, lỗi thì để lại cho người dùng xem. Cửa sổ rộng tối thiểu 1200px (`placeWide`); đừng thu nhỏ trang bằng scale, sẽ bấm trượt nút. Tool tự đặt lại thì chạy ngầm. Sau đó tải lại trang, chờ Muse kết nối và đứng yên 10 giây (tối đa 3 phút) mới báo xong. Không thấy Muse xác nhận thì so lịch sử chat trước và sau để kết luận. Đặt lại xong tài khoản nghỉ 1 phút. Tài khoản lỗi vùng còn video dở thì chờ hết giờ nghỉ mới tự đặt lại (`acc.resetDue`). `acc.autoResetAt` chặn tự đặt lại lần hai khi chưa tạo được gì.
 
-**Link lấy OTP** (`autologin.js`) có 2 loại: trang phải mở bằng trình duyệt để dò mã (`readOtp`), và hộp thư kiểu Mailluna `https://<tên miền>/<email>_read_mailbox_otp` đọc thẳng JSON ở `/public/messages` (`mailboxApi`, `readMailbox`, `pickOtp`: lấy thư mới nhất, ưu tiên thư của Meta/Muse). Cả hai trả về `{ code, stamp }`; `stamp` để không dùng lại mã cũ.
+**Link lấy OTP** (`autologin.js`) có 3 loại: trang phải mở bằng trình duyệt để dò mã (`readOtp`), và hộp thư kiểu Mailluna `https://<tên miền>/<email>_read_mailbox_otp` đọc thẳng JSON ở `/public/messages` (`mailboxApi`, `readMailbox`, `pickOtp`: lấy thư mới nhất, ưu tiên thư của Meta/Muse), và `https://tempmail.plus/en/?<email>` đọc JSON ở `/api/mails` cũng qua các hàm đó (mã nằm trong tiêu đề thư; hộp thư đặt mã PIN thì không đọc được). Tất cả trả về `{ code, stamp }`; `stamp` để không dùng lại mã cũ.
 
 **Kiểm tra hạn mức** (`waitSettings`, `readUsagePage`, `readUsage` trong `muse.js`). Trước mỗi lần mở menu, chờ tối đa 30 giây cho ô chat và nút Cài đặt sẵn sàng. Kiểm tra hộp thoại, lớp phủ, vùng bị vô hiệu, trạng thái đang kết nối và dùng Playwright `trial` để kiểm tra nút có bấm được không. Nhãn Đã kết nối có thể ẩn. Khi đủ điều kiện thì bấm ngay. Thử mở lại một lần nếu chưa thấy hộp thoại. Đọc ngay khi có số liệu trong mục Mức sử dụng, chờ tối đa 20 giây mỗi lần. Chỉ lượt kiểm tra riêng mới tải lại trang khi lỗi giao diện. Khi đang xử lý prompt, thử lại ngay trên trang hiện tại.
 

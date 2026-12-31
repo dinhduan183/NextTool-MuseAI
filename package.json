@@ -1,6 +1,6 @@
 {
   "name": "tool-muse",
-  "version": "3.3.0",
+  "version": "3.4.0",
   "private": true,
   "description": "Tạo video hàng loạt trên muse.ai bằng cookie",
   "main": "server.js",
@@ -17,5 +17,5 @@
   "engines": {
     "node": ">=18"
   },
-  "changelog": "Mỗi tài khoản chỉ giữ 1 prompt và chờ tới khi có video, không chuyển sang tài khoản khác khi Muse còn đang vẽ nên không tốn hạn mức 2 lần. Mỗi video có mã riêng để về đúng prompt, kể cả khi Muse trả dồn nhiều video. Muse im lặng lâu thì tool tự nhắn hỏi; không muốn chờ thì bấm Bỏ qua. Tài khoản lỗi trang thì nghỉ ngay, đồng hồ chỉ tính từ lúc gửi prompt."
+  "changelog": "Tự lấy mã OTP từ hộp thư tempmail.plus: dán email | link là tool tự đăng nhập, không cần mật khẩu. Chia đều luồng chạy giữa các proxy. Tải nhanh thất bại thì tool tự bấm Lưu trên Muse để lấy video. Kiểm tra hạn mức ổn định hơn, chỉnh được số luồng kiểm tra. Tài khoản mất đăng nhập có lưu thông tin thì tool tự đăng nhập lại."
 }

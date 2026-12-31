@@ -86,6 +86,12 @@ Sau khi thêm, tool tự kiểm tra cookie và hạn mức. Trạng thái hiện
 
 Nếu hiện **Kiểm tra thất bại**, xem dòng bên dưới để biết bước nào gặp lỗi. Khi không mở được Cài đặt hoặc chưa đọc được phần trăm hạn mức, tool thử lại sau 5 phút một lần nếu vẫn đang mở và tài khoản còn bật, rảnh, không bị khoá và chưa có kết quả mới. Bạn cũng có thể bấm **Kiểm tra** để thử ngay.
 
+**Thêm nhiều tài khoản, tool tự đăng nhập**
+
+- Mỗi dòng một tài khoản: `email | mật khẩu | link lấy OTP`. Không có mật khẩu thì dán `email | link lấy OTP`.
+- Hộp thư tempmail.plus dùng link dạng `https://tempmail.plus/en/?email`. Hộp thư đặt mã PIN thì tool không đọc được.
+- Hộp thư tempmail.plus không có mật khẩu: ai biết địa chỉ email cũng đọc được mã, nên đừng để lộ danh sách tài khoản.
+
 **Proxy riêng cho từng tài khoản (không bắt buộc)**
 
 - **Kho proxy** (nút trên trang Tài khoản): dán sẵn proxy, mỗi dòng một cái dạng `ip:port:user:pass`, và đặt mỗi proxy gắn tối đa bao nhiêu tài khoản (mặc định 5).
