@@ -621,13 +621,13 @@ function accGroupOf(a) {
 }
 const inGroup = (k) => state.accounts.filter((a) => accGroupOf(a) === k).length;
 // Vì sao lượt đang tạo phải chờ lâu, xem onWait trong muse.js.
-const waitText = (w) => w.why === 'ask' ? `Muse im lặng lâu, tool đã nhắn hỏi ${w.n} lần` : w.why === 'stopped' ? `Muse quá tải và dừng, thử lại lúc ${fmtDay(w.until).slice(0, 5)}` : w.why === 'retry' ? `Muse quá tải, đã bấm thử lại ${w.n} lần` : `Muse quá tải, đang tự thử lại (lần ${w.n})`;
+const waitText = (w) => w.why === 'download' ? 'Video đã có – Đang tải xuống' : w.why === 'ask' ? `Muse im lặng lâu, tool đã nhắn hỏi ${w.n} lần` : w.why === 'stopped' ? `Muse quá tải và dừng, thử lại lúc ${fmtDay(w.until).slice(0, 5)}` : w.why === 'retry' ? `Muse quá tải, đã bấm thử lại ${w.n} lần` : `Muse quá tải, đang tự thử lại (lần ${w.n})`;
 function accInfo(a) {
   const b = a.block, on = isOn(a);
   if (a.resetting) return { key: 'run', on, cls: 'run', icon: '♻', label: a.resetting === 'run' ? 'Đang đặt lại Muse' : 'Chờ đặt lại Muse', text: esc(a.resetMsg || 'Đang chờ tới lượt…') };
   if (a.status === 'login') return { key: 'login', on: false, cls: 'run', icon: '🔑', label: a.busy ? 'Đang đăng nhập' : 'Chờ đăng nhập', text: esc(a.loginMsg || 'Đang đăng nhập…') };
   if (a.status === 'checking') return { key: 'run', on, cls: 'run', icon: '↻', label: 'Đang kiểm tra', text: 'Đang đọc hạn mức trên Muse…' };
-  if (a.running && a.wait) return { key: 'run', on, cls: 'run', icon: '⏳', label: a.wait.why === 'ask' ? 'Đang chờ Muse' : 'Muse quá tải', text: waitText(a.wait) + '. Tài khoản không nhận prompt mới cho tới khi có kết quả.' };
+  if (a.running && a.wait) return { key: 'run', on, cls: 'run', icon: '⏳', label: a.wait.why === 'download' ? 'Đang tải video' : a.wait.why === 'ask' ? 'Đang chờ Muse' : 'Muse quá tải', text: waitText(a.wait) + '. Tài khoản không nhận prompt mới cho tới khi có kết quả.' };
   if (a.running) return { key: 'run', on, cls: 'run', icon: '⏳', label: 'Đang tạo', text: 'Muse đang tạo video/ảnh cho tài khoản này.' };
   if (a.checkpoint && a.museDisconnected) return { key: 'cp', on: false, cls: 'check', icon: '⚠', label: 'Muse đã ngắt kết nối', text: 'Tài khoản đã tắt. Cần gửi phiếu yêu cầu hỗ trợ cho Meta để kết nối lại.' };
   if (a.checkpoint) return { key: 'cp', on: false, cls: 'check', icon: '🛡', label: 'Bị checkpoint', text: `Meta bắt xác minh từ ${fmtDay(a.checkpoint)}. Tool không dùng tài khoản này nữa.${/Meta bắt xác minh/.test(a.lastError || '') ? '' : ' ' + esc(a.lastError || '')}` };

@@ -1,6 +1,6 @@
 # ToolMuse (NextTool - Muse AI): tài liệu cho agent và chuyên gia
 
-Cập nhật 31/12/2026, v3.2.0. Cách cài và cách dùng: xem `README.md`.
+Cập nhật 31/12/2026, v3.3.0. Cách cài và cách dùng: xem `README.md`.
 
 ## 1. Mục đích
 
@@ -22,7 +22,7 @@ Tool cần làm tốt các việc sau:
 
 ## 3. Cấu trúc
 
-Node.js 18+, Express, Playwright (Chromium). Không có bước build. Chạy `node --test scheduler.test.js usage.test.js` để kiểm thử điều phối, đọc hạn mức trên trang giả lập trong Chromium và thử lại bằng đồng hồ giả. Các bài kiểm thử không mở `data/` hay gọi Muse thật.
+Node.js 18+, Express, Playwright (Chromium). Không có bước build. Chạy `node --test scheduler.test.js usage.test.js download.test.js` để kiểm thử điều phối, đọc hạn mức và tải video trên trang giả lập trong Chromium. Các bài kiểm thử không mở `data/` hay gọi Muse thật.
 
 | File | Việc |
 |---|---|
@@ -50,6 +50,8 @@ Dữ liệu lưu bằng file JSON trong `data/`, không có database. Nhật ký
 3. `runJob()` đọc lại hạn mức nếu số liệu cũ hơn 30 phút, rồi gọi `MuseSession.generate()`.
 4. `generate()` lấy các video cũ còn nợ, đính ảnh, gửi prompt kèm mã riêng (`TM-K7Q2`). Cứ 3 giây tool đọc cả khung chat (`scan`) rồi ghép từng video với prompt (`matchChat`). Không có hạn giờ: Muse im lặng `timeoutMin` phút thì tải lại trang, nhắn hỏi rồi chờ tiếp.
 5. Có kết quả thì lưu vào `output/<dự án>/`. Có lỗi thì `runJob()` phân loại theo bảng ở mục 5.
+
+**Tải video** trong `muse.js`. Sau khi ghép đúng thẻ, `grabVideo` thử `grabPreview` trước. Nếu thiếu nguồn phát, tải lỗi hoặc MP4 không hợp lệ, `saveVideo` mở đúng thẻ đó, chờ nút Lựa chọn khác trong trình xem bật rồi bấm Lưu. Dùng sự kiện tải xuống của Playwright, kiểm tra cấu trúc MP4 trước khi ghi kết quả. Nếu Muse báo không thể hiển thị file, ghi nhật ký và trả về luồng thử tải lại. Chỉ `finishJob` sau khi ghi file mới đánh dấu hoàn thành.
 
 **Vì sao đọc giao diện mà không gọi API:** Muse gửi chat qua WebSocket mã hoá. Vì vậy tool phụ thuộc vào chữ và cấu trúc trang Muse; Muse đổi giao diện hoặc câu chữ là có thể hỏng.
 

@@ -117,6 +117,8 @@ Khi cookie hết hạn, tài khoản báo **Cần đăng nhập** và mục Tài
 
 Video/ảnh tạo xong tự lưu vào thư mục `output/<tên dự án>/`. Bấm **📁 Thư mục output** ở sidebar để mở.
 
+Khi thấy **Video đã có – Đang tải xuống**, tool đã tìm thấy video trong chat và đang lưu về máy. Nếu cách tải nhanh thất bại, tool tự mở video trong trình duyệt ngầm và bấm **Lưu**. Đồng hồ vẫn chạy đến khi lưu xong. Bạn có thể xem nhật ký ở phần chi tiết prompt. Tránh bấm **Bỏ qua** lúc này vì có thể tốn thêm lượt tạo.
+
 ## 6. Cập nhật bản mới
 
 Tool tự kiểm tra bản mới trên GitHub (lúc mở và 6 tiếng một lần). Khi có bản mới, sidebar hiện ô **Có bản mới** → bấm **Cập nhật ngay**. Tool tự tải, cài và khởi động lại.

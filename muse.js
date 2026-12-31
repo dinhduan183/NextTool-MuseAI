@@ -152,6 +152,27 @@ async function checkDisconnected(page) {
   if (blocked) throw Object.assign(new Error('Muse đã ngắt kết nối. Cần gửi phiếu yêu cầu hỗ trợ cho Meta.'), { code: 'MUSE_DISCONNECTED' });
 }
 
+// Kiểm tra các hộp MP4 cấp ngoài để loại ảnh xem trước, HTML và file bị cắt.
+function validVideo(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 10000 || buf.toString('ascii', 4, 8) !== 'ftyp') return false;
+  let movie = false, media = false;
+  for (let i = 0; i < buf.length;) {
+    if (i + 8 > buf.length) return false;
+    let size = buf.readUInt32BE(i);
+    const type = buf.toString('ascii', i + 4, i + 8);
+    if (size === 1) {
+      if (i + 16 > buf.length) return false;
+      size = Number(buf.readBigUInt64BE(i + 8));
+      if (size < 16) return false;
+    } else if (!size) size = buf.length - i;
+    if (size < 8 || i + size > buf.length) return false;
+    if (type === 'moov' && buf.subarray(i, i + size).includes('vide')) movie = true;
+    if (type === 'mdat' && size > 8) media = true;
+    i += size;
+  }
+  return movie && media;
+}
+
 // Chỉ ghi tín hiệu kỹ thuật khi hết giờ. Không lưu HTML, nội dung chat hay log thô.
 async function usageDiagnostic(page, error, step, attempt) {
   const evidence = ['intercepts pointer events', 'not enabled', 'not visible', 'not stable',
@@ -700,7 +721,18 @@ class MuseSession {
   }
 
   // Tải một video trong khung chat. Muse chỉ hiện ảnh xem trước, rê chuột vào mới gắn thẻ <video>. Chưa tải được thì trả về null.
-  async grabVideo(id) {
+  async grabVideo(id, log = () => {}, halt = () => false) {
+    const fast = await this.grabPreview(id).catch(e => {
+      if (!this.page || this.page.isClosed()) throw e;
+      return null;
+    });
+    if (fast && validVideo(fast.buf)) return fast;
+    if (halt()) return null;
+    log('Không lấy được video từ ảnh xem trước → mở video và bấm Lưu');
+    return this.saveVideo(id, log, halt);
+  }
+
+  async grabPreview(id) {
     const box = this.page.locator(`[data-tm-v="${id}"]`);
     const src = () => box.evaluate((el) => { const v = el.tagName === 'VIDEO' ? el : el.querySelector('video'); return v && v.readyState >= 1 && v.duration > 0 ? v.currentSrc || v.src : null; }, null, { timeout: 3000 }).catch(() => null);
     let s = await src();
@@ -710,6 +742,75 @@ class MuseSession {
       s = await src();
     }
     return s ? this.grab(s) : null;
+  }
+
+  async saveVideo(id, log = () => {}, halt = () => false) {
+    const page = this.page;
+    const box = page.locator(`[data-tm-v="${id}"]`);
+    const viewer = page.locator('[role=dialog]:visible,dialog:visible');
+    const more = viewer.getByRole('button', { name: /^(Lựa chọn khác|Tùy chọn khác|Tuỳ chọn khác|More options|More actions|More)$/i });
+    const save = page.getByText(/^(Lưu|Save|Download|Tải xuống)$/i).filter({ visible: true });
+    let step = 'mở đúng thẻ video', opened = false, download, timer;
+    try {
+      if (await viewer.count() || await save.count()) return null;
+      await box.click({ timeout: 5000 });
+      opened = true;
+      step = 'chờ trình phát video';
+      // Không đợi thẻ video: trình xem có thể cho Lưu trước khi phát được.
+      await more.first().waitFor({ state: 'visible', timeout: 12000 });
+      if (await more.count() !== 1) { log('Số nút trong trình xem: ' + await more.count()); return null; }
+      if (halt()) return null;
+      step = 'mở Lựa chọn khác';
+      const until = Date.now() + 180000;
+      while (!(await save.count())) {
+        if (halt()) return null;
+        if (Date.now() >= until) throw Object.assign(new Error(), { name: 'TimeoutError' });
+        if (!(await more.isVisible())) throw new Error();
+        if (!(await more.isEnabled({ timeout: 2000 }))) {
+          if (await viewer.getByText(/Không thể hiển thị file phương tiện|Unable to display media|Couldn.t display media/i).first().isVisible()) {
+            log('Muse báo không thể hiển thị file phương tiện trong trình xem');
+            return null;
+          }
+          await page.waitForTimeout(500);
+          continue;
+        }
+        await more.click({ timeout: 5000 });
+        await save.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+      }
+      step = 'bấm Lưu';
+      if (halt()) return null;
+      const pending = page.waitForEvent('download', { timeout: 90000 }).catch(() => null);
+      await save.click({ timeout: 5000 });
+      step = 'nhận file từ Muse';
+      download = await pending;
+      if (!download) throw new Error();
+      const file = await Promise.race([download.path(), new Promise((_, reject) => {
+        const deadline = Date.now() + 90000;
+        timer = setInterval(() => {
+          if (!halt() && Date.now() < deadline) return;
+          clearInterval(timer);
+          download.cancel().catch(() => {});
+          reject(Object.assign(new Error(), { name: 'TimeoutError' }));
+        }, 1000);
+      })]);
+      clearInterval(timer);
+      step = 'xác thực MP4';
+      const buf = await fs.promises.readFile(file);
+      if (!validVideo(buf)) throw new Error();
+      log(`Đã tải video bằng nút Lưu (${buf.length} byte)`);
+      return { buf, type: 'video/mp4' };
+    } catch (e) {
+      if (page.isClosed()) throw e;
+      log(`Không tải được bằng nút Lưu ở bước ${step} (${e.name === 'TimeoutError' ? 'hết thời gian chờ' : 'không khả dụng'})`);
+      return null;
+    } finally {
+      clearInterval(timer);
+      if (download) await download.delete().catch(() => {});
+      if (opened && !page.isClosed()) {
+        await page.keyboard.press('Escape').catch(() => {});
+        if (await more.first().isVisible().catch(() => false)) await page.keyboard.press('Escape').catch(() => {});
+      }
+    }
   }
   async grab(src) {
     await this.page.waitForTimeout(1500); // chờ blob tải xong
@@ -778,7 +879,7 @@ class MuseSession {
     };
     const misses = new Map(); // video chưa tải được → số lần đã thử
     const fetchVideo = async (id) => {
-      const got = await this.grabVideo(id);
+      const got = await this.grabVideo(id, log, halt);
       if (!got) misses.set(id, (misses.get(id) || 0) + 1);
       return got;
     };
@@ -887,7 +988,9 @@ class MuseSession {
           else if (readOthers(clean(r.reply))) review = 'Muse không ghi mã và có nhắc tới video khác';
         }
         if (id) {
+          onWait({ why: 'download' });
           const got = await fetchVideo(id);
+          await check();
           if (got) return { ...write(got, outDir, fileBase), review };
           if (misses.get(id) % 4 === 0) { log('Chưa tải được video, tải lại trang'); await this.refresh(); }
           continue;
