@@ -84,6 +84,8 @@ Mật khẩu chỉ gõ trên trang muse.ai, tool không đọc và không lưu m
 
 Sau khi thêm, tool tự kiểm tra cookie và hạn mức. Trạng thái hiện **Sẵn sàng** là dùng được.
 
+Nếu hiện **Kiểm tra thất bại**, xem dòng bên dưới để biết bước nào gặp lỗi. Khi không mở được Cài đặt hoặc chưa đọc được phần trăm hạn mức, tool thử lại sau 5 phút một lần nếu vẫn đang mở và tài khoản còn bật, rảnh, không bị khoá và chưa có kết quả mới. Bạn cũng có thể bấm **Kiểm tra** để thử ngay.
+
 **Proxy riêng cho từng tài khoản (không bắt buộc)**
 
 - **Kho proxy** (nút trên trang Tài khoản): dán sẵn proxy, mỗi dòng một cái dạng `ip:port:user:pass`, và đặt mỗi proxy gắn tối đa bao nhiêu tài khoản (mặc định 5).
@@ -95,6 +97,14 @@ Sau khi thêm, tool tự kiểm tra cookie và hạn mức. Trạng thái hiện
 - Proxy lỗi thì chỉ tài khoản đó tạm nghỉ, tool dò lại mỗi 10 phút và không tự chuyển về mạng máy.
 - Lá cờ là nước của IP mà Muse nhìn thấy. Tool dò bằng trang cloudflare.com, mở qua chính proxy đó.
 - Dùng proxy HTTP. SOCKS5 có mật khẩu không dùng được.
+
+**Tool chia luồng chạy như thế nào?**
+
+Chỉ thêm proxy vào kho thì tài khoản cũ vẫn dùng mạng như trước. Muốn gán proxy cho các tài khoản cũ, chọn các tài khoản đó → **Proxy** → **Tự chia từ kho**.
+
+Khi có luồng trống, tool tự ưu tiên giao prompt mới cho tài khoản dùng proxy có ít luồng đang chạy nhất. Nếu tải bằng nhau, tài khoản sắp reset hạn mức được ưu tiên. Các tài khoản dùng mạng máy được tính chung một nhóm.
+
+Ví dụ, nếu mỗi proxy có 5 tài khoản sẵn sàng, 8 luồng trên 3 proxy sẽ chia thành **3, 3 và 2**. Tool vẫn có thể chạy nhiều tài khoản cùng proxy khi cần. Mức 5 mặc định trong kho chỉ áp dụng khi tự gán tài khoản cho proxy. Prompt đã gửi luôn được ưu tiên quay lại đúng tài khoản, nên số luồng giữa các nhóm có thể tạm thời lệch nhau.
 
 Khi cookie hết hạn, tài khoản báo **Cần đăng nhập** và mục Tài khoản ở sidebar có số đỏ — bấm **Đăng nhập lại** trên dòng đó.
 

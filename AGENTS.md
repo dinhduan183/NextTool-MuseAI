@@ -1,6 +1,6 @@
 # ToolMuse (NextTool - Muse AI): tài liệu cho agent và chuyên gia
 
-Cập nhật 30/12/2026, v3.1.0. Cách cài và cách dùng: xem `README.md`.
+Cập nhật 31/12/2026, v3.2.0. Cách cài và cách dùng: xem `README.md`.
 
 ## 1. Mục đích
 
@@ -22,7 +22,7 @@ Tool cần làm tốt các việc sau:
 
 ## 3. Cấu trúc
 
-Node.js 18+, Express, Playwright (Chromium). Không có bước build, chưa có bộ test tự động trong repo.
+Node.js 18+, Express, Playwright (Chromium). Không có bước build. Chạy `node --test scheduler.test.js usage.test.js` để kiểm thử điều phối, đọc hạn mức trên trang giả lập trong Chromium và thử lại bằng đồng hồ giả. Các bài kiểm thử không mở `data/` hay gọi Muse thật.
 
 | File | Việc |
 |---|---|
@@ -44,7 +44,9 @@ Dữ liệu lưu bằng file JSON trong `data/`, không có database. Nhật ký
 ## 4. Một prompt đi qua những bước nào
 
 1. `POST /api/jobs` tạo mục, trạng thái `queued`.
-2. `tick()` giao việc: mỗi tài khoản giữ đúng 1 prompt, có kết quả rồi mới nhận prompt khác; nhiều tài khoản chạy song song (giới hạn bằng `maxThreads`). Mục đã gửi mà tool phải ngừng chờ (`job.at`) được quay lại trước. Tài khoản sắp reset hạn mức được dùng trước.
+2. `tick()` giao mỗi tài khoản tối đa 1 prompt, giới hạn tổng số luồng bằng `maxThreads` (0 là không giới hạn). Ưu tiên quay lại đúng tài khoản cho mục đã gửi (`job.at`), sau đó mới cân bằng tải cho prompt mới.
+   - Đếm tài khoản trong `working`, kể cả mục vừa quay lại, theo `pool.keyOf(acc.proxy)` (địa chỉ, cổng và user). Tài khoản dùng mạng máy chung khoá rỗng. Dùng proxy hiện tại cả khi đang chờ đổi sang `nextProxy`.
+   - Mỗi lần giao việc, ưu tiên nhóm ít luồng nhất có tài khoản nhận được việc. Nếu bằng tải, dùng `byReset` rồi thứ tự tài khoản. Chỉ tăng tải khi giao được prompt. Không giới hạn riêng số luồng mỗi proxy.
 3. `runJob()` đọc lại hạn mức nếu số liệu cũ hơn 30 phút, rồi gọi `MuseSession.generate()`.
 4. `generate()` lấy các video cũ còn nợ, đính ảnh, gửi prompt kèm mã riêng (`TM-K7Q2`). Cứ 3 giây tool đọc cả khung chat (`scan`) rồi ghép từng video với prompt (`matchChat`). Không có hạn giờ: Muse im lặng `timeoutMin` phút thì tải lại trang, nhắn hỏi rồi chờ tiếp.
 5. Có kết quả thì lưu vào `output/<dự án>/`. Có lỗi thì `runJob()` phân loại theo bảng ở mục 5.
@@ -78,6 +80,12 @@ Với dòng 9, prompt đã lỗi ở 3 tài khoản đang chạy tốt thì kế
 **Đặt lại Muse** (`reset`, `waitReady` trong `muse.js`; `runReset`, `pumpDue`, `canAutoReset` trong `server.js`). Chỉ bấm xác nhận đúng 1 lần. Người dùng tự bấm thì chạy trong cửa sổ thật (`opts.show`), dải tên ghi bước đang làm, đếm ngược 5 giây trước khi xác nhận: đóng cửa sổ trước đó là huỷ (`e.cancelled`), đóng sau đó thì tool kiểm tra tiếp ở chế độ ngầm. Xong thì cửa sổ tự đóng, lỗi thì để lại cho người dùng xem. Cửa sổ rộng tối thiểu 1200px (`placeWide`); đừng thu nhỏ trang bằng scale, sẽ bấm trượt nút. Tool tự đặt lại thì chạy ngầm. Sau đó tải lại trang, chờ Muse kết nối và đứng yên 10 giây (tối đa 3 phút) mới báo xong. Không thấy Muse xác nhận thì so lịch sử chat trước và sau để kết luận. Đặt lại xong tài khoản nghỉ 1 phút. Tài khoản lỗi vùng còn video dở thì chờ hết giờ nghỉ mới tự đặt lại (`acc.resetDue`). `acc.autoResetAt` chặn tự đặt lại lần hai khi chưa tạo được gì.
 
 **Link lấy OTP** (`autologin.js`) có 2 loại: trang phải mở bằng trình duyệt để dò mã (`readOtp`), và hộp thư kiểu Mailluna `https://<tên miền>/<email>_read_mailbox_otp` đọc thẳng JSON ở `/public/messages` (`mailboxApi`, `readMailbox`, `pickOtp`: lấy thư mới nhất, ưu tiên thư của Meta/Muse). Cả hai trả về `{ code, stamp }`; `stamp` để không dùng lại mã cũ.
+
+**Kiểm tra hạn mức** (`waitSettings`, `readUsagePage`, `readUsage` trong `muse.js`). Trước mỗi lần mở menu, chờ tối đa 30 giây cho ô chat và nút Cài đặt sẵn sàng. Kiểm tra hộp thoại, lớp phủ, vùng bị vô hiệu, trạng thái đang kết nối và dùng Playwright `trial` để kiểm tra nút có bấm được không. Nhãn Đã kết nối có thể ẩn. Khi đủ điều kiện thì bấm ngay. Thử mở lại một lần nếu chưa thấy hộp thoại. Đọc ngay khi có số liệu trong mục Mức sử dụng, chờ tối đa 20 giây mỗi lần. Chỉ lượt kiểm tra riêng mới tải lại trang khi lỗi giao diện. Khi đang xử lý prompt, thử lại ngay trên trang hiện tại.
+
+Khi thao tác hết giờ, `usageDiagnostic` ghi trạng thái kỹ thuật vào `lastCheck.diagnostics` kể cả khi lần thử tiếp theo thành công. Không lưu nội dung trang hoặc log thô của Playwright.
+
+Nếu vẫn lỗi giao diện, `checkAccount` trong `server.js` ghi bước lỗi vào `lastCheck.reason`. Sau 5 phút, `retryUsage` xếp hàng kiểm tra thêm một lần nếu tài khoản còn rảnh, đủ điều kiện và chưa có kết quả mới. Bộ hẹn giờ không lưu qua lần khởi động lại.
 
 **Mất đăng nhập** chỉ được kết luận khi thấy màn hình đăng nhập của Muse (`waitChat`). Trang chậm thì mở lại 1 lần rồi báo lỗi thường.
 

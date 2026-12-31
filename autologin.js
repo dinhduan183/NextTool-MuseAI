@@ -342,6 +342,7 @@ function install(app, deps) {
       autoLogin({ email: acc.email, password: acc.password, otpUrl: acc.otpUrl, log: (m) => { acc.loginMsg = m; }, slot, slots: Math.max(getParallel(), slot + 1), ctl, who: deps.who(acc), proxy: acc.proxy })
         .then(async (cookie) => {
           acc.cookie = cookie; acc.status = 'new'; acc.lastError = null; acc.usage = null; clearStrikes(acc); deps.leaveCheckpoint(acc);
+          if (acc.block?.reason === 'error' && acc.block.cookie) delete acc.block;
           await dropSession(acc);
           done++;
           return true;

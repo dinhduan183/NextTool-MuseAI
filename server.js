@@ -370,7 +370,7 @@ function limitStats() {
   const now = Date.now(), avg = (from, to) => { const v = limits.filter((x) => x.videos && now - x.at >= from && now - x.at < to); return v.length ? { n: v.length, videos: Math.round((v.reduce((s, x) => s + x.videos, 0) / v.length) * 10) / 10 } : null; };
   return { now: avg(0, WEEK), prev: avg(WEEK, 2 * WEEK) };
 }
-// Lần reset kế tiếp. Hạn mức không dùng hết sẽ mất khi reset nên tài khoản nào reset trước thì chạy trước.
+// Khi tải proxy bằng nhau, ưu tiên tài khoản sắp reset để tận dụng hạn mức.
 function nextReset(a) {
   let r = resetTime(a.usage);
   if (!r) return Infinity; // chưa có số liệu: chạy sau cùng
@@ -470,10 +470,10 @@ async function dropSession(acc) {
 
 // Đọc hạn mức của tài khoản. Không tự đổi trạng thái busy (người gọi lo).
 // soft: không vào được Muse thì chưa kết luận cookie lỗi (để luật 3 prompt liên tiếp quyết định).
-async function readUsage(acc, soft, { checkOnly = false, manual = false } = {}) {
+async function readUsage(acc, soft, { checkOnly = false, manual = false, diagnostics } = {}) {
   const s = getSession(acc);
   try {
-    acc.usage = await s.readUsage({ checkOnly });
+    acc.usage = await s.readUsage({ checkOnly, diagnostics });
     // Chỉ lần kiểm tra do người dùng yêu cầu mới xoá lỗi prompt cũ.
     // Giữ các khoá khác và thời gian nghỉ khi vẫn có video đang tạo.
     if (manual && !acc.checkpoint && Number.isFinite(acc.usage.planUsed)) {
@@ -729,7 +729,34 @@ async function resumeQueue() {
 const holdMsg = () => (settings.paused && settings.pauseReason) || null;
 
 const askLogin = new Set(); // id tài khoản cần tự đăng nhập lại nếu kiểm tra thấy mất đăng nhập
-async function checkAccount(acc, auto) {
+// Chỉ thử một lần cho tới khi Muse xác nhận phiên dùng được.
+const recovering = new WeakSet();
+function recoverLogin(list, manual = false) {
+  if (stopping || !loginCtl) return;
+  const eligible = list.filter(a => (a.status === 'invalid' || a.block?.cookie) &&
+    (manual || (a.enabled && !recovering.has(a))) && !a.museDisconnected &&
+    !resetting.has(a.id) && accounts.includes(a) && loginCtl.canLogin(a));
+  if (!eligible.length) return;
+  for (const a of eligible) recovering.add(a);
+  loginCtl.startLogin(eligible);
+}
+// Chỉ thử lại một lần cho đúng lượt lỗi đọc giao diện, qua hàng đợi kiểm tra.
+const usageRetries = new WeakMap();
+function retryAllowed(a, failed) {
+  return accounts.includes(a) && a.lastCheck === failed && a.enabled && a.cookie &&
+    !a.block && !a.checkpoint && !busy.has(a.id) && !resetting.has(a.id) && !holders.has(a.id) &&
+    !['login', 'invalid', 'checking'].includes(a.status) && !(a.usage?.checkedAt > failed.at) &&
+    !(a.lastOkAt > failed.at) && !stopping;
+}
+function retryUsage(a) {
+  const failed = a.lastCheck;
+  setTimeout(() => {
+    if (!retryAllowed(a, failed) || checkQueue.includes(a)) return;
+    usageRetries.set(a, failed);
+    queueCheck([a]);
+  }, 5 * MIN).unref();
+}
+async function checkAccount(acc, auto, retry = false) {
   if (busy.has(acc.id)) return;
   busy.add(acc.id);
   const started = Date.now();
@@ -737,17 +764,21 @@ async function checkAccount(acc, auto) {
   acc.was = prev;
   acc.status = 'checking';
   const asked = askLogin.delete(acc.id); // người dùng bấm Kiểm tra: mất đăng nhập thì đăng nhập lại luôn
+  const diagnostics = [];
   const seenGeo = geoOf(acc);
   if (asked || !seenGeo || !seenGeo.cc || Date.now() - seenGeo.at > GEO_TTL) findGeo(acc);
   try {
-    await readUsage(acc, auto, { checkOnly: true, manual: asked });
+    await readUsage(acc, auto, { checkOnly: true, manual: asked, diagnostics });
+    recovering.delete(acc);
     acc.lastCheck = { at: Date.now(), ms: Date.now() - started, result: 'ok' };
+    if (diagnostics.length) acc.lastCheck.diagnostics = diagnostics;
   } catch (e) {
     const disconnected = e.code === 'MUSE_DISCONNECTED';
     const reason = disconnected ? 'Muse đã ngắt kết nối' : acc.status === 'invalid' ? 'Cần đăng nhập'
       : /chưa thấy ô chat/.test(e.message) ? 'Chưa thấy ô chat'
-      : /Timeout|timeout/.test(e.message) ? 'Quá thời gian chờ' : 'Không đọc được hạn mức';
+      : e.usageMenu ? e.message : /Timeout|timeout/.test(e.message) ? 'Quá thời gian chờ' : 'Không đọc được hạn mức';
     acc.lastCheck = { at: Date.now(), ms: Date.now() - started, result: 'failed', reason };
+    if (diagnostics.length) acc.lastCheck.diagnostics = diagnostics;
     if (disconnected || e.code === 'LOGIN_REQUIRED') return;
     if (acc.status === 'checking') acc.status = prev === 'checking' ? 'new' : prev;
     if (acc.proxy && acc.status !== 'invalid' && !/cookie/i.test(e.message) && (await netFault(acc, e)) === 'proxy') {
@@ -755,10 +786,15 @@ async function checkAccount(acc, auto) {
       restProxy(acc, e);
       acc.lastCheck.reason = 'Lỗi proxy';
       acc.lastError = e.proxy ? e.message : proxyMsg(acc.proxy);
-    }
+    } else if (e.usageMenu && !retry && !acc.block && acc.enabled) retryUsage(acc);
   }
-  finally { await dropSession(acc); busy.delete(acc.id); saveAcc(); tick(); } // kiểm tra xong thì đóng trang cho nhẹ máy
-  if (asked && acc.status === 'invalid' && accounts.includes(acc) && loginCtl && loginCtl.canLogin(acc)) loginCtl.startLogin([acc]);
+  finally {
+    await dropSession(acc);
+    busy.delete(acc.id);
+    if (acc.status === 'invalid') recoverLogin([acc], asked);
+    saveAcc();
+    tick();
+  }
 }
 
 const working = new Set(); // tài khoản đang chiếm 1 luồng: từ lúc nhận mục tới khi đọc lại hạn mức xong và đóng việc
@@ -856,7 +892,7 @@ async function runJob(acc, job) {
       debt: debtsOf(acc, job),
       onEnter: () => { if (own()) { job.sentAt = Date.now(); saveJobs(); } },
       onUnsent: () => { if (own()) { delete job.sentAt; saveJobs(); } },
-      onSent: () => { if (own() && !job.sentAt) job.sentAt = Date.now(); if (acc.warn) { delete acc.warn; saveAcc(); } }, // gửi được rồi: lỗi trước đó đã qua
+      onSent: () => { recovering.delete(acc); if (own() && !job.sentAt) job.sentAt = Date.now(); if (acc.warn) { delete acc.warn; saveAcc(); } }, // gửi được rồi: lỗi trước đó đã qua
       onWait: (w) => { if (own()) job.wait = w; },
       onSteady: () => { if (own()) delete job.slips; },
     });
@@ -864,6 +900,7 @@ async function runJob(acc, job) {
     if (r.old && job.sentAt) noteLate(acc, job, { cancel: true }); // nhận được video của lần gửi trước, lần gửi này không cần nữa
     finishJob(acc, job, r, to.proj);
     runs.delete(job.id);
+    recovering.delete(acc);
     if (!acc.block || !isWeekBlock(acc.block)) { delete acc.block; acc.status = 'ok'; }
     acc.lastError = null;
     acc.strikes = 0;
@@ -897,8 +934,8 @@ async function runJob(acc, job) {
       noteLate(acc, job, { cancel: true, told: !!e.told });
       if (!acc.block) restBusy(acc, { busyLate: true });
       await dropSession(acc);
-    } else if (e.code === 'MUSE_DISCONNECTED' || e.code === 'LOGIN_REQUIRED') {
-      if (e.code === 'LOGIN_REQUIRED') { acc.status = 'invalid'; acc.lastError = msg; }
+    } else if (e.code === 'MUSE_DISCONNECTED' || e.code === 'LOGIN_REQUIRED' || /Mất đăng nhập Muse, cookie đã hết hạn/i.test(e.message)) {
+      if (e.code !== 'MUSE_DISCONNECTED') { acc.status = 'invalid'; acc.lastError = msg; }
       held = !!job.sentAt;
       requeue = !held;
       log(msg + (held ? ' Giữ prompt đã gửi, bấm Bỏ qua để chuyển tài khoản.' : ' Chuyển prompt chưa gửi sang tài khoản khác.'));
@@ -1018,6 +1055,7 @@ async function runJob(acc, job) {
     working.delete(acc.id);
     if (autoReset) queueReset([acc]);
     saveJobs();
+    recoverLogin([acc]);
     saveAcc();
     sessions.get(acc.id)?.keepCookies?.(); // trang có thể còn mở để làm mục tiếp
     // Có mục tiếp thì chạy luôn trên trang đang mở; không thì đóng trang, không để trang rảnh chiếm máy.
@@ -1187,9 +1225,26 @@ function tick() {
   }
   queue = queue.filter((j) => j.status === 'queued' && !j.at);
   let live = 0;
-  for (const acc of [...accounts].sort(byReset)) { // cùng ngày reset thì theo số thứ tự
-    if (max && running >= max) return;
-    if (!queue.length) return;
+  if (!queue.length || (max && running >= max)) return;
+  // Tính cả luồng từ trước và mục vừa quay lại. Mạng máy dùng chung khoá rỗng.
+  const groups = new Map();
+  for (const [rank, acc] of [...accounts].sort(byReset).entries()) {
+    const key = pool.keyOf(acc.proxy);
+    if (!groups.has(key)) groups.set(key, { load: 0, pending: [], index: 0 });
+    const group = groups.get(key);
+    if (working.has(acc.id)) group.load++;
+    else if (!busy.has(acc.id)) group.pending.push({ acc, rank });
+  }
+  while (queue.length && (!max || running < max)) {
+    let best;
+    for (const group of groups.values()) {
+      const head = group.pending[group.index];
+      if (!head) continue;
+      if (!best || group.load < best.load ||
+          (group.load === best.load && head.rank < best.pending[best.index].rank)) best = group;
+    }
+    if (!best) break;
+    const { acc } = best.pending[best.index++];
     if (!usable(acc)) continue;
     live++;
     const can = queue.filter((j) => !(j.tried || []).includes(acc.id)); // không giao lại mục đã lỗi ở chính tài khoản này
@@ -1198,6 +1253,7 @@ function tick() {
     if (!job) continue;
     queue = queue.filter((j) => j !== job);
     runJob(acc, job);
+    best.load++;
     running++;
   }
   // Không còn gì đang chạy mà mọi tài khoản dùng được đều đã thử các mục còn lại → báo lỗi.
@@ -1533,9 +1589,13 @@ let checking = 0, checkTotal = 0, checkSkipped = 0;
 function pumpCheck() {
   while (!stopping && checking < checkSlots() && checkQueue.length) {
     const a = checkQueue.shift();
+    const failed = usageRetries.get(a);
+    usageRetries.delete(a);
+    const retry = !!failed && !askLogin.has(a.id);
+    if (retry && !retryAllowed(a, failed)) { checkSkipped++; continue; }
     if (!accounts.includes(a) || a.checkpoint || busy.has(a.id) || a.status === 'login') { checkSkipped++; askLogin.delete(a.id); continue; }
     checking++;
-    checkAccount(a).finally(() => { checking--; pumpCheck(); });
+    checkAccount(a, retry, retry).finally(() => { checking--; pumpCheck(); });
   }
 }
 setTimeout(reopen, 1500); // vừa mở tool
@@ -1948,6 +2008,7 @@ app.listen(PORT, '127.0.0.1', () => {
   const url = `http://localhost:${PORT}`;
   console.log(`NextTool - Muse AI đang chạy: ${url}`);
   if (!process.env.NO_OPEN) openBrowser(url);
+  recoverLogin(accounts);
   tick();
 });
 

@@ -152,6 +152,46 @@ async function checkDisconnected(page) {
   if (blocked) throw Object.assign(new Error('Muse đã ngắt kết nối. Cần gửi phiếu yêu cầu hỗ trợ cho Meta.'), { code: 'MUSE_DISCONNECTED' });
 }
 
+// Chỉ ghi tín hiệu kỹ thuật khi hết giờ. Không lưu HTML, nội dung chat hay log thô.
+async function usageDiagnostic(page, error, step, attempt) {
+  const evidence = ['intercepts pointer events', 'not enabled', 'not visible', 'not stable',
+    'detached', 'outside of the viewport', 'locator resolved', 'click action done']
+    .filter(s => error.message.includes(s));
+  const snapshot = await page.evaluate(() => {
+    const visible = el => !!el?.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+    const all = sel => [...document.querySelectorAll(sel)].filter(visible);
+    const buttons = all('button[aria-haspopup="menu"]');
+    const button = buttons.find(b => /^(Cài đặt|Settings)$/.test(b.getAttribute('aria-label')));
+    const rect = button?.getBoundingClientRect();
+    const hit = rect && document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2);
+    const overlay = hit && !button.contains(hit) ? hit : null;
+    const dialogs = all('[role=dialog],[role=alertdialog],dialog,[aria-modal=true]');
+    const text = dialogs.map(d => d.innerText).join('\n');
+    const style = overlay && getComputedStyle(overlay);
+    const bounds = overlay?.getBoundingClientRect();
+    const labels = document.body.innerText.split('\n').map(s => s.trim());
+    return {
+      ready: document.readyState, chat: !!all('textarea[placeholder]').length,
+      connected: labels.some(s => /^(Đã kết nối|Connected)$/i.test(s)),
+      menus: buttons.length, button: !button ? 'missing' : button.matches(':disabled,[aria-disabled=true]') ? 'disabled'
+        : !hit ? 'offscreen' : overlay ? 'covered' : 'clear',
+      blocker: overlay ? ['DIV','BUTTON','IFRAME','SPAN','SVG'].includes(overlay.tagName) ? overlay.tagName : 'other' : null,
+      modal: !!overlay?.closest('[role=dialog],[role=alertdialog],dialog,[aria-modal=true]'),
+      layer: overlay ? { position: style.position, opacity: style.opacity,
+        full: bounds.width >= innerWidth * 0.95 && bounds.height >= innerHeight * 0.95 } : null,
+      inert: !!button?.closest('[inert]'), pointerDisabled: !!button && getComputedStyle(button).pointerEvents === 'none',
+      pagePointerDisabled: getComputedStyle(document.body).pointerEvents === 'none',
+      loading: all('[aria-busy=true],[role=progressbar]').length,
+      settingsHidden: !button && !!document.querySelector('button[aria-label="Cài đặt"], button[aria-label="Settings"]'),
+      dialogs: dialogs.length, menuItems: all('[role=menuitem]').length,
+      prompt: !dialogs.length ? null : /cookie/i.test(text) ? 'cookie' : /notification|thông báo/i.test(text) ? 'notification'
+        : /verify|xác minh/i.test(text) ? 'verification' : /what.*call|gọi.*là gì/i.test(text) ? 'name'
+        : /Mức sử dụng|Usage/i.test(text) ? 'settings' : 'other'
+    };
+  }).catch(() => ({ unavailable: true }));
+  return { step, attempt: attempt+1, evidence, ...snapshot };
+}
+
 // Mỗi tài khoản giữ 1 context + 1 tab muse.ai.
 // opts.show = { who, slot, slots }: mở bằng cửa sổ thật cho người dùng xem (Đặt lại Muse). Người dùng đóng cửa sổ thì
 // this.gone = true, các lần mở sau chuyển sang chạy ngầm.
@@ -206,8 +246,7 @@ class MuseSession {
         // Kiểm tra chỉ đọc cài đặt. Gửi prompt vẫn phải đợi Muse kết nối.
         if (checkOnly) {
           await this.waitChat(page, attempt === 1 ? 15000 : CHAT_WAIT);
-          // Ô chat có thể chỉ hiện thoáng qua trước màn hình ngắt kết nối.
-          await page.getByText(/^(Đã kết nối|Connected)$/).first().waitFor({ state: 'visible', timeout: 2000 }).catch(() => {});
+          // readUsagePage chờ giao diện thực sự dùng được trước khi mở menu.
           await checkDisconnected(page);
         } else await this.settle(page);
         return;
@@ -346,62 +385,131 @@ class MuseSession {
   }
 
   // Đọc "Mức sử dụng" trong Cài đặt của Muse (số liệu này đi qua kênh mã hoá nên phải đọc từ giao diện).
-  async readUsage({ checkOnly = false } = {}) {
+  async readUsage({ checkOnly = false, diagnostics } = {}) {
     try {
-      return await this.readUsagePage(checkOnly);
+      return await this.readUsagePage(checkOnly, diagnostics);
     } catch (e) {
-      if (!this.page || this.page.isClosed()) throw e;
+      const page = this.page;
+      if (!page || page.isClosed()) throw e;
       const navigation = /Execution context was destroyed|because of a navigation/i.test(e.message);
       if (!navigation && !e.usageMenu) throw e;
-      if (e.usageMenu && await this.page.locator(INPUT_SEL).first().isVisible()) {
-        // Menu có thể chưa sẵn sàng hoặc Muse sắp chuyển trang.
-        await this.page.locator(INPUT_SEL).first().waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
+      // Không tải lại khung chat đang dùng để tạo hoặc nhận kết quả.
+      if (checkOnly && !navigation) {
+        try {
+          await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+        } catch (err) {
+          if (err.name !== 'TimeoutError') throw err;
+          throw Object.assign(new Error('Quá thời gian tải lại trang hạn mức'), { usageMenu: true });
+        }
       }
-      await this.waitChat(this.page, CHAT_WAIT, true);
-      return this.readUsagePage(checkOnly);
+      await this.waitChat(page, CHAT_WAIT, true);
+      return this.readUsagePage(checkOnly, diagnostics);
     }
   }
 
-  async readUsagePage(checkOnly) {
+  async waitSettings(button, diagnostics, timeout = 30000) {
+    const page = this.page;
+    const end = Date.now() + timeout;
+    try {
+      const ready = await page.waitForFunction(input => {
+        const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+        const shown = selector => [...document.querySelectorAll(selector)].some(visible);
+        if (!shown(input) || shown('[role=dialog],[role=alertdialog],[aria-modal=true],dialog[open]')) return false;
+        const btn = [...document.querySelectorAll('button[aria-haspopup="menu"]')].find(el =>
+          /^(Cài đặt|Settings)$/.test(el.getAttribute('aria-label')) && visible(el));
+        if (!btn || btn.closest('[inert],[aria-disabled=true],[aria-busy=true]') || btn.disabled) return false;
+        const r = btn.getBoundingClientRect();
+        if (!btn.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2))) return false;
+        // Một số bố cục ẩn nhãn kết nối. Khi đó kiểm tra trực tiếp khả năng tương tác.
+        const labels = document.body.innerText.split('\n').map(s => s.trim());
+        return labels.some(s => /^(Đã kết nối|Connected)$/i.test(s)) ||
+          !labels.some(s => /^(Đang kết nối|Connecting|Reconnecting|Đang kết nối lại)[.…]*$/i.test(s));
+      }, INPUT_SEL, { timeout, polling: 150 });
+      await ready.dispose();
+      await button.click({ trial: true, timeout: Math.max(1, end - Date.now()) });
+    } catch (e) {
+      if (e.name !== 'TimeoutError') throw e;
+      await checkDisconnected(page);
+      const info = await usageDiagnostic(page, e, 'Chờ giao diện Cài đặt', 0);
+      diagnostics?.push(info);
+      const reason = info.dialogs ? 'Có hộp thoại đang mở' : info.inert || info.button === 'covered'
+        ? 'Giao diện Cài đặt đang bị che hoặc bị khoá' : info.button === 'missing'
+        ? 'Chưa hiện nút Cài đặt' : info.button === 'disabled' ? 'Nút Cài đặt chưa bật'
+        : 'Giao diện Muse chưa sẵn sàng';
+      throw Object.assign(new Error(reason), { usageMenu: true });
+    }
+  }
+
+  async readUsagePage(checkOnly, diagnostics) {
     await this.open(checkOnly);
     const page = this.page;
-    await page.keyboard.press('Escape').catch(() => {});
-    const raw = await page.evaluate(async () => {
-      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-      const until = async (find, ms) => {
-        const end = Date.now() + ms;
-        do {
-          const hit = find();
-          if (hit) return hit;
-          await sleep(100);
-        } while (Date.now() < end);
-      };
-      const btn = await until(() => document.querySelector('button[aria-haspopup="menu"][aria-label="Cài đặt"]:enabled, button[aria-haspopup="menu"][aria-label="Settings"]:enabled'), 5000);
-      if (!btn) return { err: 'Không thấy nút Cài đặt' };
-      btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }));
-      btn.click();
-      const item = await until(() => [...document.querySelectorAll('[role=menuitem]')].find((m) => m.getClientRects().length && /Cài đặt|Settings/.test(m.innerText)), 2500);
-      if (!item) return { err: 'Không mở được menu Cài đặt' };
-      item.click();
-      for (let i = 0; i < 20; i++) {
-        await sleep(400);
-        const dlg = document.querySelector('[role=dialog]');
-        const h = dlg && [...dlg.querySelectorAll('h1,h2,h3')].find((e) => /^(Mức sử dụng|Usage)$/.test(e.textContent.trim()));
-        if (h) {
-          let blk = h;
-          for (let k = 0; k < 3 && blk.innerText.length < 60; k++) blk = blk.parentElement;
-          if (/\d+\s*%/.test(blk.innerText)) return { text: blk.innerText };
+    const button = page.locator('button[aria-haspopup="menu"][aria-label="Cài đặt"]:visible, button[aria-haspopup="menu"][aria-label="Settings"]:visible').first();
+    const item = page.getByRole('menuitem', { name: /Cài đặt|Settings/i }).first();
+    const fail = (message) => Object.assign(new Error(message), { usageMenu: true });
+    const escape = () => page.keyboard.press('Escape').catch(() => {});
+    await escape();
+    try {
+      await this.waitSettings(button, diagnostics);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let reason = 'Không bấm được nút Cài đặt';
+        try {
+          await button.click({ timeout: 5000 });
+          reason = 'Không mở được menu Cài đặt';
+          await item.click({ timeout: 3000 });
+          reason = 'Không thấy hộp thoại Cài đặt';
+          await page.locator('[role=dialog]:visible').first().waitFor({ timeout: 3000 });
+          break;
+        } catch (e) {
+          if (e.name !== 'TimeoutError') throw e;
+          if (diagnostics) diagnostics.push(await usageDiagnostic(page, e, reason, attempt));
+          if (attempt) throw fail(reason);
+          await escape();
+          await this.waitSettings(button, diagnostics);
         }
       }
-      return { err: 'Không đọc được mục Mức sử dụng' };
-    });
-    await page.keyboard.press('Escape').catch(() => {});
-    if (!checkOnly) await page.waitForTimeout(400);
-    await checkDisconnected(page);
-    if (raw.err) throw Object.assign(new Error(raw.err), { usageMenu: true });
-    const usage = parseUsage(raw.text);
-    if (usage.planUsed === undefined) throw new Error('Không đọc được phần trăm hạn mức');
-    return usage;
+      const result = await page.evaluate(() => new Promise(resolve => {
+        let reason = 'Không thấy mục Mức sử dụng';
+        const finish = result => {
+          observer.disconnect();
+          clearTimeout(timer);
+          resolve(result);
+        };
+        const read = () => {
+          for (const dlg of document.querySelectorAll('[role=dialog]')) {
+            if (!dlg.getClientRects().length || getComputedStyle(dlg).visibility !== 'visible') continue;
+            const lines = dlg.innerText.split('\n').map(s => s.trim()).filter(Boolean);
+            const start = lines.findIndex(s => /^(Mức sử dụng|Usage)$/i.test(s));
+            if (start < 0) continue;
+            reason = 'Mức sử dụng chưa hiện phần trăm của gói';
+            const part = lines.slice(start + 1);
+            const end = part.findIndex(s => /^(Nâng cấp|Upgrade|Ngôn ngữ|Language|Giao diện|Appearance)(?:\s|$)/i.test(s));
+            const section = end < 0 ? part : part.slice(0, end);
+            const extra = section.findIndex(s => /^(Token bổ sung|(?:Additional|Extra|Bonus) tokens)/i.test(s));
+            const plan = extra < 0 ? section : section.slice(0, extra);
+            const used = s => /(?:Đã dùng\s*\d+\s*%|\d+\s*%\s*used|Used\s*\d+\s*%)/i.test(s);
+            if (!plan.some(used)) continue;
+            if (extra >= 0 && !section.slice(extra).some(used)) {
+              reason = 'Token bổ sung chưa hiện phần trăm';
+              continue;
+            }
+            return finish({ text: ['Usage', ...section.filter(s => !s.includes('%') || used(s))].join('\n') });
+          }
+        };
+        const observer = new MutationObserver(read);
+        const timer = setTimeout(() => finish({ err: reason }), 20000);
+        observer.observe(document.body, { subtree: true, childList: true, characterData: true,
+          attributes: true, attributeFilter: ['hidden', 'class', 'style', 'aria-hidden'] });
+        read();
+      }));
+      if (result.err) throw fail(result.err);
+      const usage = parseUsage(result.text);
+      if (!(usage.planUsed >= 0 && usage.planUsed <= 100)) throw fail('Phần trăm hạn mức không hợp lệ');
+      return usage;
+    } finally {
+      await escape();
+      if (!checkOnly) await page.waitForTimeout(400);
+      if (!page.isClosed()) await checkDisconnected(page);
+    }
   }
 
   // Mở hộp thoại "Đặt lại Muse", điền tên tác nhân và trả về nút xác nhận (CHƯA bấm).

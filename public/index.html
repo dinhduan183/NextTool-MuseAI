@@ -613,6 +613,7 @@ function accGroupOf(a) {
   const b = a.block, s = ['login', 'checking'].includes(a.status) ? a.was : a.status;
   if (a.checkpoint) return 'cp';
   if (!a.enabled) return 'off';
+  if (a.status === 'login') return 'active';
   if (a.resetting && b && b.reason === 'region') return 'rest'; // tool đang tự xử lý
   if (a.resetDue && b && b.reason === 'region' && !b.cookie) return 'rest';
   if (s === 'invalid' || (b && (b.cookie || b.late || ['region', 'error', 'proxy'].includes(b.reason)))) return 'todo';
