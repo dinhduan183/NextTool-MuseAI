@@ -495,7 +495,10 @@ async function readUsage(acc, soft, { checkOnly = false, manual = false } = {}) 
     acc.lastError = acc.usage.exhausted ? 'Đã hết hạn mức sử dụng' : null;
   } catch (e) {
     if (e.code === 'MUSE_DISCONNECTED') markDisconnected(acc, e);
-    else if (/cookie/i.test(e.message)) {
+    else if (e.code === 'LOGIN_REQUIRED') {
+      acc.status = 'invalid';
+      acc.lastError = e.message;
+    } else if (/cookie/i.test(e.message)) {
       await dropSession(acc);
       if (!soft && !(await netFault(acc))) { acc.status = 'invalid'; warnAcc(acc, e.message); } // mất mạng thì chưa kết luận cookie lỗi
       acc.lastError = e.message;
@@ -745,7 +748,7 @@ async function checkAccount(acc, auto) {
       : /chưa thấy ô chat/.test(e.message) ? 'Chưa thấy ô chat'
       : /Timeout|timeout/.test(e.message) ? 'Quá thời gian chờ' : 'Không đọc được hạn mức';
     acc.lastCheck = { at: Date.now(), ms: Date.now() - started, result: 'failed', reason };
-    if (disconnected) return;
+    if (disconnected || e.code === 'LOGIN_REQUIRED') return;
     if (acc.status === 'checking') acc.status = prev === 'checking' ? 'new' : prev;
     if (acc.proxy && acc.status !== 'invalid' && !/cookie/i.test(e.message) && (await netFault(acc, e)) === 'proxy') {
       if (acc.block && acc.block.reason === 'proxy') acc.block.until = Date.now() + PROXY_REST;
@@ -828,7 +831,7 @@ async function runJob(acc, job) {
     // Kiểm tra hạn mức trước khi chạy nếu số liệu đã cũ.
     if (!back && (!acc.usage || Date.now() - acc.usage.checkedAt > USAGE_TTL)) {
       log('Kiểm tra hạn mức tài khoản…');
-      await readUsage(acc, true).catch((e) => { if (e.code === 'MUSE_DISCONNECTED' || /cookie/i.test(e.message)) throw e; });
+      await readUsage(acc, true).catch((e) => { if (e.code === 'MUSE_DISCONNECTED' || e.code === 'LOGIN_REQUIRED' || /cookie/i.test(e.message)) throw e; });
       if (acc.usage) log(`Hạn mức: đã dùng ${acc.usage.planUsed}%`);
     }
     if (job.stopReq) throw Object.assign(new Error('Đã dừng'), { halt: 'stop' });
@@ -894,7 +897,8 @@ async function runJob(acc, job) {
       noteLate(acc, job, { cancel: true, told: !!e.told });
       if (!acc.block) restBusy(acc, { busyLate: true });
       await dropSession(acc);
-    } else if (e.code === 'MUSE_DISCONNECTED') {
+    } else if (e.code === 'MUSE_DISCONNECTED' || e.code === 'LOGIN_REQUIRED') {
+      if (e.code === 'LOGIN_REQUIRED') { acc.status = 'invalid'; acc.lastError = msg; }
       held = !!job.sentAt;
       requeue = !held;
       log(msg + (held ? ' Giữ prompt đã gửi, bấm Bỏ qua để chuyển tài khoản.' : ' Chuyển prompt chưa gửi sang tài khoản khác.'));
@@ -1569,6 +1573,12 @@ app.post('/api/accounts/bulk-act', (req, res) => {
   const list = accounts.filter((a) => want.has(a.id));
   const manual = [];
   let n = list.length;
+  if (action === 'check' && req.body.checkOnly === true) {
+    // Chỉ chẩn đoán, không yêu cầu đăng nhập lại hay mở khoá lỗi cũ.
+    const count = queueCheck(list.filter((a) => a.enabled && !a.checkpoint && a.status !== 'invalid' &&
+      !askLogin.has(a.id) && !checkQueue.includes(a) && !resetting.has(a.id)));
+    return res.json({ count, skipped: list.length - count });
+  }
   if (action === 'check') return res.json(smartCheck(list));
   else if (action === 'verified') { // người dùng đã tự xác minh: đăng nhập lại, được thì mới ra khỏi tab Checkpoint
     const cp = list.filter((a) => a.checkpoint && !a.museDisconnected && !busy.has(a.id) && a.status !== 'login'), login = cp.filter((a) => loginCtl && loginCtl.hasLogin(a));

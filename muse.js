@@ -12,6 +12,7 @@ const MUSE_URL = 'https://muse.ai/';
 const INPUT_SEL = 'textarea[placeholder]';
 const FILE_SEL = 'input[type=file]';
 // Màn hình đăng nhập của Muse: thấy đúng màn hình này mới kết luận mất đăng nhập.
+const LOGIN_HEADING = /^(Đăng nhập vào Muse|Log in to Muse|Sign in to Muse)$/i;
 const LOGIN_TEXT = /Dùng email hoặc số di động|Tiếp tục bằng (Facebook|Instagram)|Continue with (Facebook|Instagram)|Use (your )?(email|mobile)/i;
 const CHAT_WAIT = 30000; // chờ ô chat hiện
 const POLL = 3000; // nhịp đọc khung chat khi chờ kết quả
@@ -220,7 +221,7 @@ class MuseSession {
         }
         await ctx.close().catch(() => {});
         if (mine) { this.context = null; this.page = null; }
-        if (!mine || attempt >= 2 || e.code === 'MUSE_DISCONNECTED' || /cookie/i.test(e.message)) throw e;
+        if (!mine || attempt >= 2 || e.code === 'MUSE_DISCONNECTED' || e.code === 'LOGIN_REQUIRED' || /cookie/i.test(e.message)) throw e;
       }
     }
   }
@@ -256,15 +257,27 @@ class MuseSession {
     } catch {}
   }
 
-  async waitChat(page, timeout = CHAT_WAIT) {
+  async waitChat(page, timeout = CHAT_WAIT, redirected = false) {
     const chat = page.locator(INPUT_SEL).first(), login = page.getByText(LOGIN_TEXT).first();
+    const landing = page.getByRole('heading', { name: LOGIN_HEADING }).first();
+    const other = page.getByRole('button', { name: /^(Dùng tài khoản khác|Use another account|Use a different account)$/i }).first();
     const end = Date.now() + timeout;
     let seen = 0; // màn hình đăng nhập phải đứng yên vài giây, không phải chỉ thoáng qua lúc tải
     while (Date.now() < end) {
-      if (await chat.isVisible()) return;
-      await checkDisconnected(page);
-      seen = (await login.isVisible()) ? seen + 1 : 0;
-      if (seen >= 5) throw new Error('Mất đăng nhập Muse, cookie đã hết hạn');
+      try {
+        if (await chat.isVisible()) return;
+        await checkDisconnected(page);
+        const saved = await landing.isVisible() && await other.isVisible();
+        seen = saved || await login.isVisible() ? seen + 1 : 0;
+        if (seen >= 5) {
+          if (saved || redirected) throw Object.assign(new Error('Muse yêu cầu đăng nhập lại'), { code: 'LOGIN_REQUIRED' });
+          throw new Error('Mất đăng nhập Muse, cookie đã hết hạn');
+        }
+      } catch (e) {
+        if (!/Execution context was destroyed|because of a navigation/i.test(e.message)) throw e;
+        seen = 0;
+        redirected = true;
+      }
       await page.waitForTimeout(1000);
     }
     throw new Error('Trang Muse mở quá chậm, chưa thấy ô chat');
@@ -334,6 +347,22 @@ class MuseSession {
 
   // Đọc "Mức sử dụng" trong Cài đặt của Muse (số liệu này đi qua kênh mã hoá nên phải đọc từ giao diện).
   async readUsage({ checkOnly = false } = {}) {
+    try {
+      return await this.readUsagePage(checkOnly);
+    } catch (e) {
+      if (!this.page || this.page.isClosed()) throw e;
+      const navigation = /Execution context was destroyed|because of a navigation/i.test(e.message);
+      if (!navigation && !e.usageMenu) throw e;
+      if (e.usageMenu && await this.page.locator(INPUT_SEL).first().isVisible()) {
+        // Menu có thể chưa sẵn sàng hoặc Muse sắp chuyển trang.
+        await this.page.locator(INPUT_SEL).first().waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
+      }
+      await this.waitChat(this.page, CHAT_WAIT, true);
+      return this.readUsagePage(checkOnly);
+    }
+  }
+
+  async readUsagePage(checkOnly) {
     await this.open(checkOnly);
     const page = this.page;
     await page.keyboard.press('Escape').catch(() => {});
@@ -369,7 +398,7 @@ class MuseSession {
     await page.keyboard.press('Escape').catch(() => {});
     if (!checkOnly) await page.waitForTimeout(400);
     await checkDisconnected(page);
-    if (raw.err) throw new Error(raw.err);
+    if (raw.err) throw Object.assign(new Error(raw.err), { usageMenu: true });
     const usage = parseUsage(raw.text);
     if (usage.planUsed === undefined) throw new Error('Không đọc được phần trăm hạn mức');
     return usage;
@@ -517,6 +546,11 @@ class MuseSession {
   // Đọc cả khung chat theo thứ tự từ trên xuống → [{ text, own }, { video: id }, { image: src }], xem matchChat.
   // sents: nguyên văn các tin nhắn đã gửi mà không có mã (ảnh, hoặc prompt gửi từ bản cũ).
   async scan(sents) {
+    if (!(await this.page.locator(INPUT_SEL).first().isVisible()) &&
+        (await this.page.getByText(LOGIN_TEXT).first().isVisible() ||
+         await this.page.getByRole('heading', { name: LOGIN_HEADING }).first().isVisible())) {
+      await this.waitChat(this.page, 6000, true);
+    }
     await checkDisconnected(this.page);
     return this.page.evaluate(({ sents, OWN }) => {
       const norm = (s) => s.replace(/\s+/g, ' ').trim();
